@@ -1449,10 +1449,51 @@ def find_booster_ip(sock: socket.socket):
         try:
             data, addr = sock.recvfrom(1024)
 
-            if "Booster" in str(data) and addr[0] not in ip_list:
-                ip_list.append(addr[0])
+            if "Booster" in str(data):
+                add_robot_ip(addr[0])
         except BlockingIOError:
             return
+
+ip_list_lock = threading.Lock()
+
+def add_robot_ip(ip):
+    with ip_list_lock:
+        if ip not in ip_list:
+            ip_list.append(ip)
+
+def local_scan_networks():
+    # private subnets on real interfaces; robots broadcasting with a different netmask
+    # (e.g. to 10.255.255.255 from a /24) are dropped by the kernel, so they're probed instead
+    import ipaddress
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=2).stdout
+    except Exception:
+        return []
+    networks = []
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[1].startswith(("lo", "docker", "br-", "veth", "tailscale", "virbr")):
+            continue
+        iface = ipaddress.ip_interface(fields[3])
+        if iface.is_private and iface.network.prefixlen >= 22:
+            networks.append((iface.ip, iface.network))
+    return networks
+
+def probe_robots():
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probe(ip):
+        try:
+            with socket.create_connection((ip, video_stream_port), timeout=0.4):
+                add_robot_ip(ip)
+        except OSError:
+            pass
+
+    while True:
+        hosts = [str(h) for own, net in local_scan_networks() for h in net.hosts() if h != own]
+        with ThreadPoolExecutor(max_workers=64) as pool:
+            list(pool.map(probe, hosts))
+        time.sleep(15)
 
 async def ws_loop(url):
     import websockets
@@ -1495,6 +1536,7 @@ def connect(ip):
 app.on_startup(lambda: robot_ip and connect(robot_ip))
 app.on_startup(lambda: robot_ip and start_sender(robot_ip))
 app.on_startup(start_discovery)
+app.on_startup(lambda: threading.Thread(target=probe_robots, daemon=True).start())
 app.on_startup(start_pad)
 app.on_shutdown(lambda: head and head.shutdown())
 app.on_shutdown(shutdown_video_recording)
