@@ -9,7 +9,7 @@ import pygame._sdl2.controller as sdl_controller
 from nicegui import app, ui
 from grpc_control import GrpcHead, Sender
 from robot import extract_jpeg, map_stick, map_yaw, parse
-import hashlib, hmac, html, json, posixpath, random, secrets, shlex, socket
+import hashlib, hmac, html, json, posixpath, random, re, secrets, shlex, socket
 import cv2
 import numpy as np
 
@@ -78,6 +78,7 @@ state = {
     "depth_view": None, "depth_view_count": -1,  # its colormapped JPEG, made on demand
     "detections": [], "detections_count": 0,  # [{label, confidence, box: [xmin, ymin, xmax, ymax]}]
     "battery": None, "waving": False, "chasing": False, "kicking": False, "walking": False,
+    "status": None, "status_at": 0.0,  # latest decoded status (id 10000) message, see extract_status
 }
 recording_status = "Not recording"
 recording_active = False
@@ -877,6 +878,74 @@ def extract_battery(msg: bytes):
         pass
     return None
 
+def decode_value(wt, v, depth=0):
+    """Best-effort protobuf value for display: int, float, str, or a nested [(field, value)] list."""
+    if wt == 0:
+        return v
+    if wt == 5:
+        return round(struct.unpack("<f", v)[0], 3)
+    if wt == 1:
+        return round(struct.unpack("<d", v)[0], 3)
+    try:
+        s = v.decode()
+        if s.isprintable():
+            return s
+    except UnicodeDecodeError:
+        pass
+    if depth < 3:
+        try:
+            return [(n, decode_value(w, x, depth + 1)) for n, w, x in parse(v)]
+        except Exception:
+            pass
+    return f"<{len(v)} bytes>"
+
+def format_value(v):
+    if isinstance(v, list):
+        return "{ " + ", ".join(f"{n}: {format_value(x)}" for n, x in v) + " }"
+    return str(v)
+
+MOTOR_NAME_PREFIX = re.compile(r"^A+(?=[A-Z][a-z])")  # firmware quirk: "AAHead_Yaw", "ALeft_Shoulder_Pitch"
+
+def extract_status(msg: bytes):
+    """Decode a status (id 10000) message into sections for the /status page, or None.
+
+    Layout of field 3 (worked out from captures, nothing in the data labels it):
+      3.2 robot info, 3.3 one per motor {1: name, 2: index, 3: online flag, 4: temp in C},
+      3.4 IMU {1: name, 2: 1, 3: responding flag}, 3.5 one per service (not shown),
+      3.6 battery {1: "battery", 3: charge %}. A motor with no fields 3 and 4 is dead or unreachable.
+    """
+    try:
+        top = parse(msg)
+        if (1, 0, 10000) not in top:
+            return None
+        body = next((v for num, wt, v in top if num == 3 and wt == 2), None)
+        if body is None:
+            return None
+        status = {"info": [], "motors": [], "imu": None, "battery": None, "battery_temp": None}
+        for num, wt, v in parse(body):
+            value = decode_value(wt, v)
+            fields = value if isinstance(value, list) else [(0, value)]
+            f = dict(fields)
+            if num == 2:
+                status["info"] = fields
+            elif num == 3:
+                status["motors"].append({
+                    "name": MOTOR_NAME_PREFIX.sub("", str(f.get(1, "?"))),
+                    "index": f.get(2, 0),  # proto3 leaves out a zero index
+                    "online": f.get(3) == 1 and 4 in f,
+                    "temp": f.get(4),
+                })
+            elif num == 4:
+                status["imu"] = {"name": str(f.get(1, "IMU")), "responding": f.get(3) == 1}
+            elif num == 6:
+                status["battery"] = f.get(3)
+                # no capture has carried a battery temperature yet; show the next numeric field if one appears
+                status["battery_temp"] = next((x for n, x in fields if n > 3 and isinstance(x, (int, float))), None)
+        status["motors"].sort(key=lambda m: m["index"] if isinstance(m["index"], int) else 999)
+        return status
+    except Exception:
+        return None
+
 def run_button_action(action, name, detected_at):
 
     action()
@@ -1503,6 +1572,8 @@ async def ws_loop(url):
                 async for msg in ws:
                     state["seen"] = time.monotonic()
                     if isinstance(msg, bytes):
+                        if (s := extract_status(msg)) is not None:
+                            state.update(status=s, status_at=time.monotonic())
                         if (b := extract_battery(msg)) is not None:
                             state["battery"] = b
                         elif not relay_active() and (j := extract_jpeg(msg)):
@@ -1523,7 +1594,7 @@ def connect(ip):
     for task in (ws_task, relay_task):
         if task:
             task.cancel()
-    state.update(battery=None, waving=False, chasing=False, kicking=False, walking=False, seen=0.0, depth_seen=0.0, detections_seen=0.0)
+    state.update(battery=None, status=None, status_at=0.0, waving=False, chasing=False, kicking=False, walking=False, seen=0.0, depth_seen=0.0, detections_seen=0.0)
     bridge_hashes["remote"] = ""
     clear_frames(CAMERAS)
     clear_relay_streams()
@@ -1902,6 +1973,7 @@ def index():
                 controller_button = ui.button(on_click=open_mapping).props(f"flat round dense {controller_icon_props()}").classes("xl:order-2 icon-btn" + (" icon-on" if controller_layout != "none" else ""))
                 with controller_button:
                     controller_tooltip = ui.tooltip(f"{controller_status} (click for mapping)")
+                ui.button(icon="monitor_heart", on_click=lambda: ui.navigate.to("/status")).props("flat round dense color=grey-4").classes("xl:order-2 icon-btn").tooltip("Robot status: motors, battery, IMU")
 
                 with ui.row().classes("items-center no-wrap gap-2 w-28 sm:w-56 xl:order-3"):
                     ui.label("Battery").classes("max-sm:hidden whitespace-nowrap")
@@ -2031,5 +2103,134 @@ def index():
     ui.timer(1 / 30, show_pad)
 
     ui.timer(1 / 30, refresh)
+
+@ui.page("/status")
+def status_page():
+    ui.add_css("""
+        .nicegui-content { padding: 0.5rem; }
+        @media (min-width: 640px) { .nicegui-content { padding: 1rem; } }
+        .panel { background: #1a1a1a; border: 1px solid #2e2e2e; border-radius: 14px; padding: 0.75rem 1rem; }
+        .icon-btn { background: #242424 !important; border: 1px solid #333; }
+        .icon-btn:hover { border-color: #FFAE00; }
+        .section-title { color: #FFAE00; font-size: 0.75rem; font-weight: 600; letter-spacing: 0.08em; margin-bottom: 0.4rem; }
+        .kv { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+        .kv td, .kv th { padding: 0.2rem 0.5rem; border-bottom: 1px solid #262626; text-align: left; vertical-align: top; }
+        .kv th { opacity: 0.6; font-weight: 500; }
+        .kv td.num { font-variant-numeric: tabular-nums; }
+        .kv tr.dead td { color: #ff6b6b; }
+        .field { opacity: 0.5; width: 3rem; }
+        .page { max-width: 1100px; }
+
+        .battery { display: flex; align-items: center; }
+        .battery-body { position: relative; width: 140px; height: 56px; border: 3px solid #cfcfcf; border-radius: 8px; padding: 4px; }
+        .battery-cap { width: 8px; height: 22px; background: #cfcfcf; border-radius: 0 4px 4px 0; }
+        .battery-fill { height: 100%; border-radius: 3px; transition: width 0.6s ease, background 0.6s ease; }
+        .battery-text { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+                        font-weight: 700; font-size: 1.1rem; color: #fff; text-shadow: 0 1px 3px #000; }
+        .imu-dot { width: 14px; height: 14px; border-radius: 50%; }
+    """)
+
+    NO_DATA = "<div class='opacity-60 text-sm'>No data</div>"
+
+    def kv_table(fields):
+        if not fields:
+            return NO_DATA
+        rows = "".join(
+            f"<tr><td class='field'>{n}</td><td>{html.escape(format_value(v))}</td></tr>" for n, v in fields
+        )
+        return f"<table class='kv'>{rows}</table>"
+
+    def motors_table(motors):
+        if not motors:
+            return NO_DATA
+        rows = []
+        for m in motors:
+            temp = "" if m["temp"] is None else f"{m['temp']}"
+            rows.append(
+                f"<tr class='{'' if m['online'] else 'dead'}'><td class='num'>{m['index']}</td>"
+                f"<td>{html.escape(m['name'])}</td><td>{'OK' if m['online'] else 'NO DATA'}</td><td class='num'>{temp}</td></tr>"
+            )
+        head = "<tr><th>#</th><th>Motor</th><th>Status</th><th>Temp °C</th></tr>"
+        return f"<table class='kv'>{head}{''.join(rows)}</table>"
+
+    def battery_colour(pct):
+        # same thresholds as the header bar on the main page
+        return "#38c25d" if pct > 80 else "#cfa923" if pct >= 30 else "#c91c1c"
+
+    with ui.column().classes("page w-full mx-auto gap-3"):
+        with ui.row().classes("panel w-full items-center gap-3 no-wrap"):
+            ui.button(icon="arrow_back", on_click=lambda: ui.navigate.to("/")).props("flat round dense color=grey-4").classes("icon-btn").tooltip("Back to NUmote")
+            ui.label("Robot status").classes("text-lg font-medium")
+            ui.label(robot_ip or "NO ROBOT").classes("text-xs opacity-70")
+            age_label = ui.label().classes("ml-auto text-xs opacity-70")
+            summary_label = ui.label().classes("text-sm font-medium")
+
+        with ui.element("div").classes("w-full grid gap-3 md:grid-cols-3"):
+            with ui.element("div").classes("panel"):
+                ui.label("BATTERY").classes("section-title")
+                with ui.row().classes("items-center gap-4"):
+                    with ui.element("div").classes("battery"):
+                        with ui.element("div").classes("battery-body"):
+                            battery_fill = ui.element("div").classes("battery-fill")
+                            battery_text = ui.label("--").classes("battery-text")
+                        ui.element("div").classes("battery-cap")
+                    battery_temp_label = ui.label().classes("text-sm opacity-80")
+            with ui.element("div").classes("panel"):
+                ui.label("IMU").classes("section-title")
+                with ui.row().classes("items-center gap-2 no-wrap"):
+                    imu_dot = ui.element("div").classes("imu-dot")
+                    imu_label = ui.label("No data").classes("text-sm")
+            with ui.element("div").classes("panel"):
+                ui.label("ROBOT INFO").classes("section-title")
+                info_html = ui.html(sanitize=False)
+
+        with ui.element("div").classes("panel w-full"):
+            ui.label("MOTORS").classes("section-title")
+            motors_html = ui.html(sanitize=False)
+
+    last = {}
+
+    def refresh():
+        s, at = state["status"], state["status_at"]
+        age = time.monotonic() - at if at else None
+        age_label.text = "No status received" if age is None else f"Updated {age:.1f} s ago" + (" (stale)" if age > 5 else "")
+        if at == last.get("at"):
+            return
+        last["at"] = at
+        s = s or {"info": [], "motors": [], "imu": None, "battery": None, "battery_temp": None}
+
+        dead = [m["name"] for m in s["motors"] if not m["online"]]
+        if not s["motors"]:
+            summary_label.text, colour = "", "#aaa"
+        elif dead:
+            summary_label.text, colour = f"{len(dead)}/{len(s['motors'])} motors not reporting", "#ff6b6b"
+        else:
+            summary_label.text, colour = f"All {len(s['motors'])} motors OK", "#38c25d"
+        summary_label.style(replace=f"color: {colour}")
+
+        pct = s["battery"]
+        if isinstance(pct, (int, float)):
+            pct = max(0.0, min(100.0, float(pct)))
+            battery_fill.style(replace=f"width: {pct:.0f}%; background: {battery_colour(pct)}")
+            battery_text.text = f"{pct:.0f}%"
+        else:
+            battery_fill.style(replace="width: 0")
+            battery_text.text = "--"
+        t = s["battery_temp"]
+        battery_temp_label.text = f"{t:.0f} °C" if t is not None else ""
+
+        imu = s["imu"]
+        if imu is None:
+            imu_dot.style(replace="background: #6b6b6b")
+            imu_label.text = "No data"
+        else:
+            imu_dot.style(replace=f"background: {'#38c25d' if imu['responding'] else '#ff6b6b'}")
+            imu_label.text = f"{imu['name']}: {'responding' if imu['responding'] else 'not responding'}"
+
+        info_html.content = kv_table(s["info"])
+        motors_html.content = motors_table(s["motors"])
+
+    refresh()
+    ui.timer(0.5, refresh)
 
 ui.run(port=int(os.environ.get("NUMOTE_WEB_PORT", "8080")), dark=True, title="NUmote", favicon=ASSETS / "fav.png")
