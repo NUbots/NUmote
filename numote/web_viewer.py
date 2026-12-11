@@ -6,6 +6,7 @@ os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")  # no SDL window, so no focus
 import pygame
 import pygame._sdl2.controller as sdl_controller
+from fastapi import WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from nicegui import app, ui
 from grpc_control import GrpcHead, Sender
@@ -2239,6 +2240,27 @@ def status_page():
 @app.get("/vr")
 def vr():
     return FileResponse(Path(__file__).with_name("vr.html"))
+
+@app.websocket("/vr/ws")
+async def vr_frames(ws: WebSocket):
+    """Pull-based camera stream for vr.html. Each text message from the headset asks for the next
+    frames; the reply is two little-endian u32 sizes (left, right) then those JPEGs, with size 0 for
+    a camera that has no new frame. Asking only when ready keeps a slow headset from building a backlog."""
+    await ws.accept()
+    sent = {cam: -1 for cam in CAMERAS}
+    try:
+        while True:
+            await ws.receive_text()
+            while not any(state["jpeg"][cam] and state["count"][cam] != sent[cam] for cam in CAMERAS):
+                await asyncio.sleep(0.005)
+            jpegs = []
+            for cam in CAMERAS:
+                fresh = state["jpeg"][cam] and state["count"][cam] != sent[cam]
+                jpegs.append(state["jpeg"][cam] if fresh else b"")
+                sent[cam] = state["count"][cam]
+            await ws.send_bytes(struct.pack("<II", *map(len, jpegs)) + b"".join(jpegs))
+    except WebSocketDisconnect:
+        pass
 
 def ensure_self_signed_cert():
     """Return (cert, key) paths, generating them on first run. WebXR needs HTTPS off localhost."""
