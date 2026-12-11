@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
-certs/
+recordings/*
+.venv/
+.numote_settings.json
+/certs
