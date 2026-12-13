@@ -18,7 +18,52 @@ A browser remote for Booster K1 robots: live cameras, driving from on-screen sti
 
 `scripts/numote.sh` (picks a free port if 8080 is taken), then open http://localhost:8080
 
+<<<<<<< Updated upstream
 Set `NUMOTE_WEB_PORT` to change the port. 
+=======
+## Diagnostics
+
+Open **ACTIONS** and choose **DIAGNOSTICS** for a passive report covering SDK/ROS availability,
+sensor freshness, head-camera streams, battery, joint telemetry, and relay health. Depth and
+detection streams are not included in the general health check. The report can be downloaded as JSON.
+
+An **E-STOP** button remains visible in the control row. It stops NUmote joystick and head motion,
+requests the Booster locomotion SDK to enter damping mode so joint torque is released, and clears
+NUmote's walking/chase/kick/wave state. It is a software stop, not a replacement for physically
+disconnecting power or any hardware emergency-stop system.
+
+Passive diagnostics now subscribe to the robot's 22-joint state stream and report each joint's
+position, velocity, estimated effort, telemetry age, and finite-value health. It also reads the
+low-state motor stream for all 22 parallel motors, reporting motor position, velocity,
+acceleration, estimated torque, temperature, lost-communication state, mode, and reserved health
+fields. Battery state includes charge, voltage, and current. Motor-temperature warning/failed
+thresholds default to 70 C / 80 C and can be changed with `NUMOTE_MOTOR_TEMP_WARNING_C` and
+`NUMOTE_MOTOR_TEMP_FAILED_C`. The active test performs a bounded head-yaw sweep only, using the
+confirmed `RotateHead` SDK API. Whole-body active per-servo movement remains disabled until joint
+limits and a safe per-joint command API are confirmed.
+Active test results are saved as timestamped `numote-active-diagnostics-*.json` browser downloads
+and are also displayed in a report dialog, including before/after joint data and failures.
+The active test temporarily enters `kWalking`, performs the bounded head-yaw sweep, returns the
+head to center, and restores the robot's previous locomotion mode.
+**ACTIVE DIAGNOSTICS** is available only as a guarded workflow; it requires an on-screen confirmation
+and will not send servo movement until the exact Booster SDK actuator interface is confirmed.
+
+## Robot status
+
+Press ROBOT STATUS in NUmote to query the robot model, SDK version, locomotion mode, and active body-control state through the authenticated relay. This is read-only and confirms that the Booster locomotion service responds; it does not verify that the NUbots kick planner or kick skill is installed, and it does not trigger a kick.
+
+## Sensor topic discovery
+
+Press SENSOR TOPICS to list visible ROS 2 topics whose names or message types suggest ball, localization, pose, field, odometry, IMU, or robot data. The matching names and types are printed in the NUmote log. This reports the ROS 2 topic graph only; it does not verify that a topic is publishing fresh measurements.
+
+Press SENSOR DATA to inspect the latest odometry, IMU, and stamped head-pose messages, including their receive age. Topic names can be changed on the robot with `NUMOTE_ODOM_TOPIC`, `NUMOTE_IMU_TOPIC`, and `NUMOTE_HEAD_POSE_TOPIC`. This is read-only telemetry, not field localization or ball tracking.
+
+Press KICK OUTPUT to inspect the latest `nubridge/msg/Kick` message from `/kick_ball`, including its coordinate fields and receive age. The relay subscribes to this message type only; it does not forward the message to the K1 brain or trigger a kick. The robot relay startup also sources the NUbots bridge message package so this type is available.
+
+Press VISION START to request the Booster Vision service with position and color detection enabled and face detection disabled. Then press VISION DETECTIONS to query its default detection region. Results include each object's tag, confidence, bounding box, and optional position. Press VISION STOP to stop the service. Start/stop buttons report that a request was sent, not that the service acknowledged it; detection queries do not move the robot, and an empty result does not prove that the camera cannot see a ball.
+
+## Random dance
+
 
 Note: use `lsof -i :<NUMOTE_WEB_PORT>` to return the PIDs running on that port then use `kill -9 <PID>` to terminate zombie processes.
 

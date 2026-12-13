@@ -45,7 +45,6 @@ SOCCER_POWER_KICK_ACTION = os.environ.get("NUMOTE_SOCCER_POWER_KICK_ACTION_ID", 
 SOCCER_CELEBRATIONS = (  # component ids from the soccer agent's shortcut_list.json
     ("Waka Waka", "robocup_wakawaka"),
     ("Siuuu", "robocup_siuuu"),
-    ("Ring Kiss", "robocup_ring_kiss"),
     ("Arms Crossed", "robocup_arms_crossed"),
     ("Point to Sky", "robocup_point_to_sky"),
     ("Cradle Dance", "robocup_cradle"),
@@ -932,7 +931,14 @@ def send_action(action: str, value: int = 0, agent: str = "com.boosterobotics.de
     return _send_robot_request(msg, f"action {action} agent={agent}")
 
 def send_relay_command(command):
-    label = {"shoot": "Strong Kick", "dance": "Random Dance", "dangerous_dance": "Dangerous Dance"}[command]
+    label = {
+        "shoot": "Strong Kick",
+        "dance": "Random Dance",
+        "dangerous_dance": "Dangerous Dance",
+        "diagnostics": "Passive Diagnostics",
+        "active_diagnostics": "Active Diagnostics",
+        "estop": "Emergency Stop",
+    }[command]
     if not robot_ip:
         print(f"{label} failed: no robot selected")
         return None
@@ -953,11 +959,12 @@ def send_relay_command(command):
         "nonce": nonce,
         "signature": signature,
     }
+    relay_timeout = 30 if command == "active_diagnostics" else 5
     try:
-        with socket.create_connection((robot_ip, STRONG_KICK_PORT), timeout=5) as conn:
+        with socket.create_connection((robot_ip, STRONG_KICK_PORT), timeout=relay_timeout) as conn:
             conn.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
             with conn.makefile("rb") as response_stream:
-                response_line = response_stream.readline(4097)
+                response_line = response_stream.readline(1 << 20)
         if not response_line:
             raise ConnectionError("robot-action relay closed without a response")
         response = json.loads(response_line)
@@ -967,10 +974,183 @@ def send_relay_command(command):
     except Exception as e:
         print(f"{label} request failed: {e}")
         succeeded = False
+        response = {"success": False, "error": str(e)}
 
-    if not succeeded:
-        return None
     return response
+
+
+async def emergency_stop():
+    """Stop all NUmote-controlled movement immediately and without waiting for a network action."""
+    stopped = False
+    if sender:
+        sender.emergency_stop()
+        stopped = True
+    if head:
+        head.emergency_stop()
+        stopped = True
+    relay_response = await asyncio.to_thread(send_relay_command, "estop")
+    relay_stop = relay_response is not None
+    state["walking"] = False
+    state["chasing"] = False
+    state["kicking"] = False
+    state["waving"] = False
+    print(
+        f"E-STOP: local_motion={'stopped' if stopped else 'none'}, "
+        f"sdk_damping={'active' if relay_stop else 'failed'}"
+    )
+    if relay_stop:
+        ui.notify("E-STOP: joints damping; walking/head stopped", type="warning")
+    else:
+        ui.notify("E-STOP: local stops sent; remote stop failed", type="negative")
+
+
+def diagnostics_html(report):
+    rows = []
+    for section_name in ("robot", "topics", "relay", "actuators", "battery"):
+        section = report.get(section_name)
+        if isinstance(section, dict):
+            status = section.get("status", "ok")
+            message = section.get("message", "")
+            rows.append(
+                f"<div><strong>{html.escape(section_name.replace('_', ' ').title())}</strong>: "
+                f"<b>{html.escape(status.upper())}</b> - {html.escape(str(message))}</div>"
+            )
+            if section_name == "actuators" and section.get("joints"):
+                rows.append("<h3>Joint Telemetry</h3>")
+                for joint in section["joints"]:
+                    motor = joint.get("motor") or {}
+                    motor_details = ""
+                    if motor:
+                        motor_details = (
+                            f"; motor q={motor['q_rad']:.4f} rad, "
+                            f"dq={motor['dq_rps']:.4f} rad/s, "
+                            f"ddq={motor['ddq_rps2']:.4f} rad/s2, "
+                            f"tau={motor['tau_est_nm']:.3f} Nm, "
+                            f"temp={motor['temperature_c']:.1f} C, "
+                            f"lost={str(motor['lost']).lower()}, mode={motor['mode']}"
+                        )
+                    rows.append(
+                        f"<div>{html.escape(joint['name'])}: "
+                        f"position={joint['position_rad']:.4f} rad, "
+                        f"velocity={joint['velocity_rps']:.4f} rad/s, "
+                        f"effort={joint['effort_nm']:.3f} Nm "
+                        f"[{html.escape(joint['status'].upper())}]"
+                        f"{html.escape(motor_details)}</div>"
+                    )
+    for section_name in ("sensors", "streams"):
+        section = report.get(section_name)
+        if isinstance(section, dict):
+            rows.append(f"<h3>{html.escape(section_name.title())}</h3>")
+            for name, check in section.items():
+                status = check.get("status", "ok")
+                message = check.get("message", "")
+                rows.append(
+                    f"<div><strong>{html.escape(name.replace('_', ' ').title())}</strong>: "
+                    f"<b>{html.escape(status.upper())}</b> - {html.escape(str(message))}</div>"
+                )
+    if report.get("issues"):
+        rows.append("<h3>Issues</h3><ul>")
+        rows.extend(f"<li>{html.escape(issue)}</li>" for issue in report["issues"])
+        rows.append("</ul>")
+    return "".join(rows)
+
+
+async def run_passive_diagnostics():
+    if not robot_ip:
+        ui.notify("Select a robot first", type="negative")
+        return
+    ui.notify("Running passive diagnostics...", type="ongoing")
+    response = await asyncio.to_thread(send_relay_command, "diagnostics")
+    if not response:
+        ui.notify("Passive diagnostics failed", type="negative")
+        return
+    report = response["diagnostics"]
+    print("Passive diagnostics report:")
+    print(json.dumps(report, indent=2))
+
+    with ui.dialog() as dialog, ui.card().classes("w-full").style("max-width: 760px"):
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label("Passive Robot Diagnostics").classes("text-lg font-bold")
+            ui.button(icon="close", on_click=dialog.close).props("flat round dense")
+        ui.label(f"Overall: {report['overall_status'].upper()}").classes("text-base font-bold")
+        ui.label(report["timestamp"]).classes("text-xs opacity-70")
+        ui.html(diagnostics_html(report), sanitize=False).classes("w-full")
+        json_text = json.dumps(report, indent=2)
+        ui.textarea("JSON report", value=json_text).props("readonly").classes("w-full")
+        ui.button(
+            "DOWNLOAD JSON",
+            on_click=lambda: ui.download(json_text.encode(), "numote-diagnostics.json", "application/json"),
+        ).props("color=amber-8")
+    dialog.open()
+    ui.notify(
+        f"Diagnostics complete: {report['overall_status'].upper()}",
+        type="positive" if report["overall_status"] == "ok" else "warning",
+    )
+
+
+def run_active_diagnostics_confirmation():
+    with ui.dialog() as dialog, ui.card().classes("gap-3").style("max-width: 620px"):
+        ui.label("Active Servo Diagnostics").classes("text-lg font-bold")
+        ui.label(
+            "The active test performs a bounded yaw sweep of the head servos only. "
+            "The robot must be powered, securely suspended, and kept clear of people and objects. "
+            "NUmote will temporarily enter walking mode and restore the previous mode afterward."
+        ).classes("text-red-4")
+        confirmed = ui.checkbox("I have suspended the robot and made the area safe")
+        with ui.row().classes("w-full justify-end gap-2"):
+            ui.button("CANCEL", on_click=dialog.close).props("flat")
+            ui.button(
+                "RUN ACTIVE TEST",
+                on_click=lambda: start_active_diagnostics(dialog, confirmed),
+            ).props("color=red-8")
+    dialog.open()
+
+
+async def start_active_diagnostics(dialog, confirmed):
+    if not confirmed.value:
+        ui.notify("Confirm the robot is safely suspended before starting", type="negative")
+        return
+    dialog.close()
+    response = await asyncio.to_thread(send_relay_command, "active_diagnostics")
+    if not response:
+        report = {
+            "timestamp": datetime.now().astimezone().isoformat(),
+            "report_type": "active",
+            "success": False,
+            "error": "Active diagnostics were not started",
+        }
+        ui.notify(report["error"], type="negative")
+    else:
+        report = {
+            "timestamp": datetime.now().astimezone().isoformat(),
+            "report_type": "active",
+            **response,
+        }
+    print("Active diagnostics response:", json.dumps(report, separators=(",", ":")))
+
+    json_text = json.dumps(report, indent=2)
+    timestamp_name = report["timestamp"].replace(":", "-").replace(".", "-")
+    filename = f"numote-active-diagnostics-{timestamp_name}.json"
+    with ui.dialog() as report_dialog, ui.card().classes("w-full").style("max-width: 760px"):
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label("Active Servo Diagnostics").classes("text-lg font-bold")
+            ui.button(icon="close", on_click=report_dialog.close).props("flat round dense")
+        ui.label("Result: " + ("PASSED" if report.get("success") else "FAILED")).classes(
+            "text-base font-bold",
+            )
+        ui.label(report["timestamp"]).classes("text-xs opacity-70")
+        ui.label(report.get("message") or report.get("error", "Active diagnostics failed")).classes("w-full")
+        ui.textarea("JSON report", value=json_text).props("readonly").classes("w-full")
+        ui.button(
+            "DOWNLOAD JSON",
+            on_click=lambda: ui.download(json_text.encode(), filename, "application/json"),
+        ).props("color=amber-8")
+    report_dialog.open()
+    ui.download(json_text.encode(), filename, "application/json")
+    if report.get("success"):
+        ui.notify(report.get("message", "Active diagnostics completed"), type="positive")
+    else:
+        ui.notify(report.get("error", "Active diagnostics failed"), type="negative")
 
 
 def send_strong_kick():
@@ -1786,6 +1966,7 @@ def index():
 
         .amber-btn { color: #FFAE00 !important; }
         .amber-btn.btn-on { background: #FFAE00 !important; color: #1a1a1a !important; }
+        .estop-btn { background: #c10015 !important; color: #fff !important; border: 2px solid #ff4d5a !important; font-weight: 800 !important; }
         .amber-toggle { border: 1px solid #FFAE00; }
         .amber-toggle .q-btn { border-radius: 0; }
 
@@ -1915,6 +2096,10 @@ def index():
                 with ui.element("div").classes("grid grid-cols-2 gap-2 w-full sm:flex sm:flex-1 sm:w-auto sm:items-stretch"):
                     action = dict(color="#FFAE00")
                     action_classes = "min-w-0 h-9 px-1 text-xs sm:flex-1 sm:min-w-24 sm:px-3 sm:text-sm"
+                    ui.button(
+                        "E-STOP",
+                        on_click=emergency_stop,
+                    ).props("dense").classes(action_classes + " estop-btn")
                     mode_button = ui.button(text="WALK", on_click=lambda: run_robot_action("Stand" if state["walking"] else "Walk", toggle_robot_mode), **action).props("dense outline").classes(action_classes + " amber-btn")
                     with ui.element("div").classes("speed-pill min-w-0 sm:w-56 sm:shrink-0"):
                         ui.icon("speed", size="xs", color="amber-8")
@@ -1923,6 +2108,10 @@ def index():
                         ui.label().classes("w-9 text-right text-xs opacity-80").bind_text_from(speed_slider, "value", lambda v: f"{v:.0f}%")
                     chase_button = ui.button(text="CHASE", on_click=toggle_chase, **action).props("dense outline").classes(action_classes + " amber-btn")
                     with ui.dropdown_button("ACTIONS", auto_close=True, **action).props("dense outline").classes(action_classes + " amber-btn") as actions_button:
+                        with ui.item(on_click=run_passive_diagnostics):
+                            ui.item_section("DIAGNOSTICS")
+                        with ui.item(on_click=run_active_diagnostics_confirmation):
+                            ui.item_section("ACTIVE DIAGNOSTICS")
                         with ui.item(on_click=lambda: run_robot_action("Get up", send_action, "get_up")):
                             ui.item_section("GET UP")
                         with ui.item(on_click=lambda: run_robot_action("Wave", toggle_wave)):
