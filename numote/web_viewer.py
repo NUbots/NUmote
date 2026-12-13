@@ -1964,6 +1964,7 @@ def index():
         if recording_active != last.get("rec_chip"):
             last["rec_chip"] = recording_active
             rec_chip.set_visibility(recording_active)
+            recording_button.props(add="unelevated color=red-9", remove="outline") if recording_active else recording_button.props(add="outline color=grey-4", remove="unelevated")
 
         if (len(ip_list), robot_ip) != last.get("ip_built") and not menu_state["open"]:  # ip_list only ever grows
             last["ip_built"] = (len(ip_list), robot_ip)
@@ -1988,6 +1989,8 @@ def index():
         if state["chasing"] != last.get("chasing"):
             last["chasing"] = state["chasing"]
             chase_button.text = "STOP CHASE" if state["chasing"] else "CHASE"
+            # Quasar's outline style forces a transparent background that CSS can't override, so the active state is a solid button
+            chase_button.props(add="unelevated", remove="outline") if state["chasing"] else chase_button.props(add="outline", remove="unelevated")
             chase_button.classes(add="btn-on" if state["chasing"] else "", remove="" if state["chasing"] else "btn-on")
 
         if state["walking"] != last.get("walking"):
@@ -2169,7 +2172,8 @@ def index():
         .primary-btn { background: #FFAE00 !important; color: #1a1a1a !important; font-weight: 700 !important; }
         .primary-btn:hover { background: #ffbf33 !important; }
         .secondary-btn { color: #FFAE00 !important; }
-        .secondary-btn.btn-on { background: #FFAE00 !important; color: #1a1a1a !important; }
+        .q-btn.secondary-btn.btn-on { background: #FFAE00 !important; color: #1a1a1a !important; }
+        .q-btn.secondary-btn.btn-on .q-btn__content, .q-btn.secondary-btn.btn-on .q-icon { color: #1a1a1a !important; }
         .utility-btn { color: #e0e0e0 !important; }
         .estop-btn { background: #c10015 !important; color: #fff !important; border: 2px solid #ff4d5a !important; font-weight: 800 !important; letter-spacing: 0.05em; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.6); }
         .estop-btn:hover { background: #e00019 !important; }
@@ -2183,7 +2187,7 @@ def index():
         .rec-btn { font-variant-numeric: tabular-nums; }
         .rec-btn .q-btn__content { flex-wrap: nowrap; white-space: nowrap; }
         .rec-btn .rec-light { flex: 0 0 auto; margin-left: 0.3em; }
-        .rec-btn.btn-on { background: #2a1111 !important; color: #fff !important; opacity: 1 !important; border-color: #ff2d2d; }
+        .q-btn.rec-btn.btn-on { color: #fff !important; opacity: 1 !important; border-color: #ff2d2d; }
         .rec-btn.btn-on .q-btn__content { color: #fff !important; }
 
         .icon-btn.icon-on { border-color: #FFAE0080; box-shadow: 0 0 8px #FFAE0040; }
