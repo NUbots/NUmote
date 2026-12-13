@@ -18,6 +18,15 @@ A browser remote for Booster K1 robots: live cameras, driving from on-screen sti
 
 `scripts/numote.sh` (picks a free port if 8080 is taken), then open http://localhost:8080
 
+## Configuration
+
+Stable NUmote settings are kept in `config.yaml`. Video camera FPS and JPEG quality default to
+30 FPS and 98, with robot relay and web ports also configurable there. Environment variables
+override YAML values: `NUMOTE_CAMERA_FPS`, `NUMOTE_CAMERA_JPEG_QUALITY`,
+`NUMOTE_CAMERA_RELAY_PORT`, `NUMOTE_STRONG_KICK_PORT`, `NUMOTE_WEB_PORT`, and
+`NUMOTE_RECORDING_DIR`. The YAML file is loaded by the laptop app and camera FPS/quality are passed
+to the robot bridge when it starts.
+
 <<<<<<< Updated upstream
 Set `NUMOTE_WEB_PORT` to change the port. 
 =======

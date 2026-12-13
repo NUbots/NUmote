@@ -1,0 +1,14 @@
+video:
+  fps: 60
+  jpeg_quality: 90
+
+robot:
+  web_port: 8080
+  camera_relay_port: 51120
+  video_stream_port: 51111
+  strong_kick_port: 51121
+  discovery_port: 9000
+
+recording:
+  fps: 30
+  directory: recordings

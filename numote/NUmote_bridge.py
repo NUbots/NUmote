@@ -51,7 +51,12 @@ TOPIC_HINTS = ("camera", "depth", "odom", "imu", "pose", "kick", "vision", "dete
 DEPTH_STREAM = 2
 DETECTIONS_STREAM = 3
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 51120
-QUALITY = int(sys.argv[2]) if len(sys.argv) > 2 else 98
+QUALITY = int(os.environ.get("NUMOTE_CAMERA_JPEG_QUALITY", sys.argv[2] if len(sys.argv) > 2 else "98"))
+if not 1 <= QUALITY <= 100:
+	raise ValueError("NUMOTE_CAMERA_JPEG_QUALITY must be between 1 and 100")
+CAMERA_FPS = float(os.environ.get("NUMOTE_CAMERA_FPS", sys.argv[3] if len(sys.argv) > 3 else "30"))
+if not 1.0 <= CAMERA_FPS <= 120.0:
+	raise ValueError("NUMOTE_CAMERA_FPS must be between 1 and 120")
 STRONG_KICK_PORT = int(os.environ.get("NUMOTE_STRONG_KICK_PORT", "51121"))
 STRONG_KICK_TOKEN = os.environ.get("NUMOTE_STRONG_KICK_TOKEN", "")
 SDK_DOMAIN_ID = int(os.environ.get("NUMOTE_BOOSTER_SDK_DOMAIN_ID", "0"))
@@ -107,6 +112,8 @@ JOINT_NAMES = (
 latest = [None] * (DETECTIONS_STREAM + 1)  # (sequence, packet) per stream
 seq = 0
 cond = threading.Condition()
+camera_last_sent_at = [0.0] * len(TOPICS)
+camera_throttle_lock = threading.Lock()
 clients = 0
 sdk_lock = threading.Lock()
 sdk_client = None
@@ -176,6 +183,11 @@ def on_image(stream, to_bgr_image):
 	def callback(msg):
 		if not clients:  # don't spend CPU encoding when nobody is watching
 			return
+		now = time.monotonic()
+		with camera_throttle_lock:
+			if now - camera_last_sent_at[stream] < 1.0 / CAMERA_FPS:
+				return
+			camera_last_sent_at[stream] = now
 		try:
 			ok, jpeg = cv2.imencode(".jpg", to_bgr_image(msg), [cv2.IMWRITE_JPEG_QUALITY, QUALITY])
 		except Exception as e:
@@ -949,7 +961,11 @@ def main():
 	server.bind(("0.0.0.0", PORT))
 	server.listen()
 	threading.Thread(target=accept_loop, args=(server,), daemon=True).start()
-	print(f"camera relay on port {PORT}: {', '.join((*TOPICS, DEPTH_TOPIC))}", flush=True)
+	print(
+		f"camera relay on port {PORT} at {CAMERA_FPS:g} FPS, JPEG quality {QUALITY}: "
+		f"{', '.join((*TOPICS, DEPTH_TOPIC))}",
+		flush=True,
+	)
 	if STRONG_KICK_TOKEN:
 		kick_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 		kick_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
