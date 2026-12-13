@@ -156,6 +156,10 @@ class Sender(threading.Thread):
             self.move_active = self.yaw_active = False
             self.stop_pending = True
 
+    def emergency_stop(self):
+        """Immediately stop all joystick motion and request repeated zero frames."""
+        self.release()
+
     def _send_stop(self):
         for _ in range(5):
             try:
@@ -342,6 +346,15 @@ class GrpcHead(threading.Thread):
         """d-pad direction, each -1/0/1; right and up are positive."""
         with self.lock:
             self.dir = (x, y)
+
+    def emergency_stop(self):
+        """Stop head movement and send a direct zero command immediately."""
+        with self.lock:
+            self.dir = (0, 0)
+        try:
+            self.call(head_message(0, 0, self.yaw_field), timeout=self.timeout)
+        except Exception as e:
+            print(f"head emergency stop error: {e}")
 
     def _send(self, d):
         x, y = d
