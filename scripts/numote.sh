@@ -5,7 +5,7 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-START_PORT="${NUMOTE_WEB_PORT:-8080}"
+START_PORT="${NUMOTE_WEB_PORT:-}"
 MAX_TRIES=100
 
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
@@ -54,6 +54,13 @@ if [[ "$(sed -n 2p "$STAMP" 2>/dev/null)" != "$req_hash" ]]; then
 fi
 # shellcheck disable=SC1091
 source "$VENV/bin/activate"
+
+if [[ -z "$START_PORT" ]]; then
+    START_PORT="$("$VENV/bin/python" -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1])).get("robot", {}).get("web_port", 8080))' "$DIR/config.yaml")"
+    if [[ -z "$START_PORT" ]]; then
+        START_PORT=8080
+    fi
+fi
 
 port_free() {
     ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null

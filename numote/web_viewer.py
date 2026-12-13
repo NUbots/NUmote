@@ -12,10 +12,52 @@ from robot import extract_jpeg, map_stick, map_yaw, parse
 import hashlib, hmac, html, json, posixpath, random, re, secrets, shlex, socket
 import cv2
 import numpy as np
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
 SETTINGS_PATH = ROOT / ".numote_settings.json"
+CONFIG_PATH = ROOT / "config.yaml"
+
+def load_config():
+    if not CONFIG_PATH.exists():
+        return {}
+    try:
+        config = yaml.safe_load(CONFIG_PATH.read_text())
+    except (OSError, yaml.YAMLError) as e:
+        raise RuntimeError(f"Couldn't load {CONFIG_PATH}: {e}") from e
+    if config is None:
+        return {}
+    if not isinstance(config, dict):
+        raise RuntimeError(f"{CONFIG_PATH} must contain a YAML mapping")
+    return config
+
+def config_section(name):
+    section = config.get(name, {})
+    if not isinstance(section, dict):
+        raise RuntimeError(f"{CONFIG_PATH}: '{name}' must be a mapping")
+    return section
+
+def config_int(section, key, default, minimum, maximum, env_name=None):
+    value = int(os.environ.get(env_name or f"NUMOTE_{key.upper()}", section.get(key, default)))
+    if not minimum <= value <= maximum:
+        raise RuntimeError(f"{key} must be between {minimum} and {maximum}")
+    return value
+
+def config_float(section, key, default, minimum, maximum, env_name=None):
+    value = float(os.environ.get(env_name or f"NUMOTE_{key.upper()}", section.get(key, default)))
+    if not minimum <= value <= maximum:
+        raise RuntimeError(f"{key} must be between {minimum} and {maximum}")
+    return value
+
+config = load_config()
+video_config = config_section("video")
+robot_config = config_section("robot")
+recording_config = config_section("recording")
+
+CAMERA_FPS = config_float(video_config, "fps", 30.0, 1.0, 120.0, "NUMOTE_CAMERA_FPS")
+CAMERA_JPEG_QUALITY = config_int(video_config, "jpeg_quality", 98, 1, 100, "NUMOTE_CAMERA_JPEG_QUALITY")
+RECORDING_FPS = config_float(recording_config, "fps", 30.0, 1.0, 120.0)
 
 def load_settings():
     try:
@@ -35,8 +77,8 @@ if not robot_ip:
     robot_ip = str(settings.get("ip", ""))  # reconnect to the last robot used
 ip_list = [] # this is the list of discovered Robot IPs
 
-video_stream_port = 51111 # this seems to be standard for the Boosters.
-discovery_port = 9000 # found with WireShark
+video_stream_port = config_int(robot_config, "video_stream_port", 51111, 1, 65535)
+discovery_port = config_int(robot_config, "discovery_port", 9000, 1, 65535)
 KICK_ACTION = os.environ.get("NUMOTE_KICK_ACTION", "kick")
 DEFAULT_AGENT_ID = "com.boosterobotics.default"
 SOCCER_AGENT_ID = "com.boosterobotics.soccer"
@@ -51,7 +93,7 @@ SOCCER_CELEBRATIONS = (  # component ids from the soccer agent's shortcut_list.j
 )
 KICK_LATCH_SECONDS = 8  # the soccer kick stays latched on until it's switched off, so it's released after this long
 CRITICAL_BATTERY = 15  # nularm
-STRONG_KICK_PORT = int(os.environ.get("NUMOTE_STRONG_KICK_PORT", "51121"))
+STRONG_KICK_PORT = config_int(robot_config, "strong_kick_port", 51121, 1, 65535, "NUMOTE_STRONG_KICK_PORT")
 # shared with the bridge each time this app starts it, so the strong kick and dance work without any setup;
 # set NUMOTE_STRONG_KICK_TOKEN to pin one instead
 STRONG_KICK_TOKEN = os.environ.get("NUMOTE_STRONG_KICK_TOKEN") or secrets.token_hex(32)
@@ -61,7 +103,7 @@ STREAM_DEPTH = len(CAMERAS)  # stream ids after the cameras, matching NUmote_bri
 STREAM_DETECTIONS = STREAM_DEPTH + 1
 VIEWS = ("RAW", "DEPTH", "DETECTIONS")
 DETECTION_BGR = (0, 174, 255)  # #FFAE00, the colour of the on-page boxes
-CAMERA_RELAY_PORT = int(os.environ.get("NUMOTE_CAMERA_RELAY_PORT", "51120"))
+CAMERA_RELAY_PORT = config_int(robot_config, "camera_relay_port", 51120, 1, 65535, "NUMOTE_CAMERA_RELAY_PORT")
 VISION_INTERFACE_SETUP = os.environ.get(
     "NUMOTE_VISION_INTERFACE_SETUP",
     "/opt/booster/booster_agent_data/data/agents/extract/com.boosterobotics.soccer/agent/vision_interface/share/vision_interface/local_setup.bash",
@@ -149,9 +191,8 @@ SCP_LOCATION = "" # place we SCP the bridge to; empty = remote user's home direc
 ROBOT_SSH_USER = os.environ.get("NUMOTE_ROBOT_SSH_USER", "booster")
 
 class VideoRecorder:
-    FPS = 30
-
-    def __init__(self, output_dir, camera):
+    def __init__(self, output_dir, camera, fps=30.0):
+        self.FPS = fps
         ffmpeg = shutil.which(os.environ.get("NUMOTE_FFMPEG", "ffmpeg"))
         if not ffmpeg:
             raise RuntimeError("FFmpeg was not found; install it or set NUMOTE_FFMPEG")
@@ -323,7 +364,10 @@ def stop_recorders(recorders):
     return saved, errors
 
 def recordings_dir():
-    return Path(os.environ.get("NUMOTE_RECORDING_DIR", ROOT / "recordings"))
+    configured = recording_config.get("directory", "recordings")
+    recording_dir = os.environ.get("NUMOTE_RECORDING_DIR", str(configured))
+    path = Path(recording_dir)
+    return path if path.is_absolute() else ROOT / path
 
 def open_recordings_folder():
     """Opens the folder on the machine running this script."""
@@ -349,11 +393,11 @@ def toggle_video_recording():
             recorders = {}
             try:
                 for cam in cameras:
-                    recorders[cam] = VideoRecorder(output_dir, cam)
+                    recorders[cam] = VideoRecorder(output_dir, cam, RECORDING_FPS)
                 if state["depth"]:
                     recorders["depth"] = DepthRecorder(output_dir)
                 if relay_active() and CAMERAS[0] in cameras:  # detections only come through the bridge
-                    recorders["detections"] = VideoRecorder(output_dir, "detections")
+                    recorders["detections"] = VideoRecorder(output_dir, "detections", RECORDING_FPS)
                     recorders["detections_log"] = DetectionLog(output_dir)
             except Exception as e:
                 stop_recorders(recorders)
@@ -1362,6 +1406,8 @@ export RMW_IMPLEMENTATION=rmw_fastrtps_cpp RMW_FASTRTPS_USE_QOS_FROM_XML=0
 export FASTRTPS_DEFAULT_PROFILES_FILE=/opt/booster/config/dds_configs/single-board_configs/fastdds_profile.xml
 export NUMOTE_STRONG_KICK_TOKEN={shlex.quote(STRONG_KICK_TOKEN)}
 export NUMOTE_STRONG_KICK_PORT={STRONG_KICK_PORT}
+export NUMOTE_CAMERA_FPS={CAMERA_FPS}
+export NUMOTE_CAMERA_JPEG_QUALITY={CAMERA_JPEG_QUALITY}
 export NUMOTE_BRIDGE_REPORT_ADDR="${{SSH_CONNECTION%% *}}:{listener.getsockname()[1]}"
 export NUMOTE_BRIDGE_REPORT_NONCE={report_nonce}
 
