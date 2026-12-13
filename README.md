@@ -18,6 +18,8 @@ A browser remote for Booster K1 robots: live cameras, driving from on-screen sti
 
 `scripts/numote.sh` (picks a free port if 8080 is taken), then open http://localhost:8080
 
+Set `NUMOTE_WEB_PORT` to change the port.
+
 ## Configuration
 
 Stable NUmote settings are kept in `config.yaml`. Video camera FPS and JPEG quality default to
@@ -27,16 +29,13 @@ override YAML values: `NUMOTE_CAMERA_FPS`, `NUMOTE_CAMERA_JPEG_QUALITY`,
 `NUMOTE_RECORDING_DIR`. The YAML file is loaded by the laptop app and camera FPS/quality are passed
 to the robot bridge when it starts.
 
-<<<<<<< Updated upstream
-Set `NUMOTE_WEB_PORT` to change the port. 
-=======
 ## Diagnostics
 
-Open **ACTIONS** and choose **DIAGNOSTICS** for a passive report covering SDK/ROS availability,
+Open **HEALTH** and choose **Passive** for a passive report covering SDK/ROS availability,
 sensor freshness, head-camera streams, battery, joint telemetry, and relay health. Depth and
 detection streams are not included in the general health check. The report can be downloaded as JSON.
 
-An **E-STOP** button remains visible in the control row. It stops NUmote joystick and head motion,
+An **E-STOP** button stays over the video, including in fullscreen. It stops NUmote joystick and head motion,
 requests the Booster locomotion SDK to enter damping mode so joint torque is released, and clears
 NUmote's walking/chase/kick/wave state. It is a software stop, not a replacement for physically
 disconnecting power or any hardware emergency-stop system.
@@ -54,7 +53,7 @@ Active test results are saved as timestamped `numote-active-diagnostics-*.json` 
 and are also displayed in a report dialog, including before/after joint data and failures.
 The active test temporarily enters `kWalking`, performs the bounded head-yaw sweep, returns the
 head to center, and restores the robot's previous locomotion mode.
-**ACTIVE DIAGNOSTICS** is available only as a guarded workflow; it requires an on-screen confirmation
+**HEALTH > Active** is available only as a guarded workflow; it requires an on-screen confirmation
 and will not send servo movement until the exact Booster SDK actuator interface is confirmed.
 
 ## Robot status
@@ -90,7 +89,12 @@ Note: use `lsof -i :<NUMOTE_WEB_PORT>` to return the PIDs running on that port t
 - **Network icon:** pick a robot.
 - **Robot icon:** connection status, and a refresh button to update the bridge on the robot.
 - **Controller icon:** shows the controller mapping.
-- **Header:** WALK, speed slider, CHASE, ACTIONS and RECORD.
+- **Header, left:** robot picker, connection status and battery.
+- **Header, centre:** WALK/STAND (primary), speed slider and CHASE.
+- **Header, right:** SKILLS (get up, wave, kick, dance), HEALTH (passive and active diagnostics), RECORD, recordings folder, controller mapping and the robot status page.
+- **Video toolbar:** view switch, live status chips (connection, walking/standing, chasing, recording, received FPS) and fullscreen.
+- **E-STOP:** the red button over the video, which stays visible in fullscreen.
+- With a physical controller connected, the on-screen sticks dim and only mirror it on non-touch screens.
 
 ## Controller layout
 

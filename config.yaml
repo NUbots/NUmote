@@ -1,6 +1,6 @@
 video:
-  fps: 60
-  jpeg_quality: 90
+  fps: 30
+  jpeg_quality: 70
 
 robot:
   web_port: 8080

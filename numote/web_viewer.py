@@ -483,6 +483,16 @@ BUBBLES = {  # connection_summary colour -> (icon, style); the colours match the
     "red-5": ("error", "background: #c10015; color: #fff"),
 }
 
+LINK_LABELS = {"green-5": "Connected", "amber-5": "Connecting", "red-5": "Bridge error", "grey-6": "No robot"}
+
+def video_hint(colour):
+    """What to do next when there is no video; colour is connection_summary()'s."""
+    if colour == "grey-6":
+        return "Open the network menu and pick a robot."
+    if colour == "red-5":
+        return "Check the robot is on and reachable, then press refresh in the robot menu."
+    return "Starting the bridge on the robot. If this takes long, check the robot is on the same network."
+
 def robot_alive():
     """True while the robot's connection is delivering data."""
     return bool(robot_ip) and (relay_active() or time.monotonic() - state.get("seen", 0.0) < 6.0)
@@ -539,8 +549,52 @@ def set_speed_limit(percent):
     max_mag = max_yaw = percent / 100
     save_settings(speed=percent)
 
-def notify(message, **kwargs):
-    ui.notify(message, position="top", **kwargs)
+NOTIFY_ICONS = {"positive": "check_circle", "negative": "error", "warning": "warning", "info": "info"}
+NOTIFY_TIMEOUTS_MS = {"positive": 2500, "info": 3000, "warning": 5000, "negative": 6000}  # failures stay up long enough to read
+
+def notify(message, type="info", **kwargs):
+    """Every toast goes through here so they share position, icons, durations and a close button."""
+    if type in NOTIFY_ICONS:
+        kwargs.setdefault("icon", NOTIFY_ICONS[type])
+        kwargs.setdefault("timeout", NOTIFY_TIMEOUTS_MS[type])
+    ui.notify(message, position="top", type=type, close_button=True, **kwargs)
+
+def status_class(status):
+    """CSS class for a diagnostics status: ok, warning or failed."""
+    return {"ok": "st-ok", "warning": "st-warn"}.get(status, "st-fail")
+
+SHARED_CSS = """
+    :root { --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --r-sm: 8px; --r-md: 14px; --r-pill: 999px; }
+    .nicegui-content { padding: var(--s2); }
+    @media (min-width: 640px) { .nicegui-content { padding: var(--s4); } }
+    .muted { color: #b8b8b8; }
+
+    /* keyboard focus */
+    .q-btn:focus-visible, .q-item:focus-visible, .q-slider:focus-visible { outline: 2px solid #FFAE00; outline-offset: 2px; }
+
+    .panel { background: #1a1a1a; border: 1px solid #2e2e2e; border-radius: var(--r-md); }
+    .icon-btn { min-width: 40px; min-height: 40px; background: #242424 !important; border: 1px solid #333; transition: background 0.15s, border-color 0.15s, box-shadow 0.15s; }
+    .icon-btn:hover { background: #2e2e2e !important; border-color: #FFAE00; }
+    .section-title { color: #FFAE00; font-size: 0.75rem; font-weight: 600; letter-spacing: 0.08em; margin-bottom: var(--s2); }
+
+    /* dialogs and toasts match the panels */
+    .dialog-card { background: #1a1a1a !important; border: 1px solid #2e2e2e; border-radius: var(--r-md) !important; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6); }
+    .dialog-card .dialog-title { font-size: 1.05rem; font-weight: 600; }
+    .q-notification { border-radius: var(--r-sm); font-weight: 500; }
+
+    /* diagnostics report rows */
+    .st-ok { color: #38c25d; }
+    .st-warn { color: #f2c037; }
+    .st-fail { color: #ff6b6b; }
+    .diag > div { padding: var(--s1) 0; border-bottom: 1px solid #262626; }
+    .diag h3 { color: #FFAE00; font-size: 0.75rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; margin: var(--s4) 0 var(--s1); }
+"""
+
+def dialog_header(title, dialog):
+    """Title row with a close button, shared by the dialogs."""
+    with ui.row().classes("w-full items-center justify-between no-wrap"):
+        ui.label(title).classes("dialog-title")
+        ui.button(icon="close", on_click=dialog.close).props('flat round dense color=grey-4 aria-label="Close"').classes("icon-btn")
 
 def clear_frames(cameras):
     for cam in cameras:
@@ -1112,9 +1166,9 @@ async def emergency_stop():
         f"sdk_damping={'active' if relay_stop else 'failed'}"
     )
     if relay_stop:
-        ui.notify("E-STOP: joints damping; walking/head stopped", type="warning")
+        notify("E-STOP sent: joints damping, motion stopped", type="warning")
     else:
-        ui.notify("E-STOP: local stops sent; remote stop failed", type="negative")
+        notify("E-STOP: local motion stopped, robot stop failed", type="negative")
 
 
 def diagnostics_html(report):
@@ -1126,7 +1180,7 @@ def diagnostics_html(report):
             message = section.get("message", "")
             rows.append(
                 f"<div><strong>{html.escape(section_name.replace('_', ' ').title())}</strong>: "
-                f"<b>{html.escape(status.upper())}</b> - {html.escape(str(message))}</div>"
+                f"<b class='{status_class(status)}'>{html.escape(status.upper())}</b> - {html.escape(str(message))}</div>"
             )
             if section_name == "actuators" and section.get("joints"):
                 rows.append("<h3>Joint Telemetry</h3>")
@@ -1147,7 +1201,7 @@ def diagnostics_html(report):
                         f"position={joint['position_rad']:.4f} rad, "
                         f"velocity={joint['velocity_rps']:.4f} rad/s, "
                         f"effort={joint['effort_nm']:.3f} Nm "
-                        f"[{html.escape(joint['status'].upper())}]"
+                        f"[<span class='{status_class(joint['status'])}'>{html.escape(joint['status'].upper())}</span>]"
                         f"{html.escape(motor_details)}</div>"
                     )
     for section_name in ("sensors", "streams"):
@@ -1159,7 +1213,7 @@ def diagnostics_html(report):
                 message = check.get("message", "")
                 rows.append(
                     f"<div><strong>{html.escape(name.replace('_', ' ').title())}</strong>: "
-                    f"<b>{html.escape(status.upper())}</b> - {html.escape(str(message))}</div>"
+                    f"<b class='{status_class(status)}'>{html.escape(status.upper())}</b> - {html.escape(str(message))}</div>"
                 )
     if report.get("issues"):
         rows.append("<h3>Issues</h3><ul>")
@@ -1170,40 +1224,41 @@ def diagnostics_html(report):
 
 async def run_passive_diagnostics():
     if not robot_ip:
-        ui.notify("Select a robot first", type="negative")
+        notify("Select a robot first", type="warning")
         return
-    ui.notify("Running passive diagnostics...", type="ongoing")
+    notify("Running passive health check...", type="ongoing")
     response = await asyncio.to_thread(send_relay_command, "diagnostics")
     if not response:
-        ui.notify("Passive diagnostics failed", type="negative")
+        notify("Passive health check failed", type="negative")
         return
     report = response["diagnostics"]
     print("Passive diagnostics report:")
     print(json.dumps(report, indent=2))
 
-    with ui.dialog() as dialog, ui.card().classes("w-full").style("max-width: 760px"):
-        with ui.row().classes("w-full items-center justify-between"):
-            ui.label("Passive Robot Diagnostics").classes("text-lg font-bold")
-            ui.button(icon="close", on_click=dialog.close).props("flat round dense")
-        ui.label(f"Overall: {report['overall_status'].upper()}").classes("text-base font-bold")
-        ui.label(report["timestamp"]).classes("text-xs opacity-70")
-        ui.html(diagnostics_html(report), sanitize=False).classes("w-full")
+    with ui.dialog() as dialog, ui.card().classes("dialog-card w-full gap-3").style("max-width: 760px"):
+        dialog_header("Passive health check", dialog)
+        overall = report["overall_status"]
+        with ui.row().classes("items-center gap-3"):
+            ui.label(overall.upper()).classes(f"text-base font-bold {status_class(overall)}")
+            ui.label(report["timestamp"]).classes("text-xs muted")
+        ui.html(f"<div class='diag'>{diagnostics_html(report)}</div>", sanitize=False).classes("w-full")
         json_text = json.dumps(report, indent=2)
         ui.textarea("JSON report", value=json_text).props("readonly").classes("w-full")
         ui.button(
             "DOWNLOAD JSON",
+            icon="download",
             on_click=lambda: ui.download(json_text.encode(), "numote-diagnostics.json", "application/json"),
-        ).props("color=amber-8")
+        ).props("unelevated").classes("primary-btn")
     dialog.open()
-    ui.notify(
-        f"Diagnostics complete: {report['overall_status'].upper()}",
-        type="positive" if report["overall_status"] == "ok" else "warning",
+    notify(
+        f"Health check complete: {overall.upper()}",
+        type="positive" if overall == "ok" else "warning",
     )
 
 
 def run_active_diagnostics_confirmation():
-    with ui.dialog() as dialog, ui.card().classes("gap-3").style("max-width: 620px"):
-        ui.label("Active Servo Diagnostics").classes("text-lg font-bold")
+    with ui.dialog() as dialog, ui.card().classes("dialog-card gap-3").style("max-width: 620px"):
+        dialog_header("Active health check", dialog)
         ui.label(
             "The active test performs a bounded yaw sweep of the head servos only. "
             "The robot must be powered, securely suspended, and kept clear of people and objects. "
@@ -1221,7 +1276,7 @@ def run_active_diagnostics_confirmation():
 
 async def start_active_diagnostics(dialog, confirmed):
     if not confirmed.value:
-        ui.notify("Confirm the robot is safely suspended before starting", type="negative")
+        notify("Confirm the robot is safely suspended first", type="warning")
         return
     dialog.close()
     response = await asyncio.to_thread(send_relay_command, "active_diagnostics")
@@ -1230,9 +1285,9 @@ async def start_active_diagnostics(dialog, confirmed):
             "timestamp": datetime.now().astimezone().isoformat(),
             "report_type": "active",
             "success": False,
-            "error": "Active diagnostics were not started",
+            "error": "Active health check was not started",
         }
-        ui.notify(report["error"], type="negative")
+        notify(report["error"], type="negative")
     else:
         report = {
             "timestamp": datetime.now().astimezone().isoformat(),
@@ -1244,26 +1299,25 @@ async def start_active_diagnostics(dialog, confirmed):
     json_text = json.dumps(report, indent=2)
     timestamp_name = report["timestamp"].replace(":", "-").replace(".", "-")
     filename = f"numote-active-diagnostics-{timestamp_name}.json"
-    with ui.dialog() as report_dialog, ui.card().classes("w-full").style("max-width: 760px"):
-        with ui.row().classes("w-full items-center justify-between"):
-            ui.label("Active Servo Diagnostics").classes("text-lg font-bold")
-            ui.button(icon="close", on_click=report_dialog.close).props("flat round dense")
-        ui.label("Result: " + ("PASSED" if report.get("success") else "FAILED")).classes(
-            "text-base font-bold",
-            )
-        ui.label(report["timestamp"]).classes("text-xs opacity-70")
-        ui.label(report.get("message") or report.get("error", "Active diagnostics failed")).classes("w-full")
+    with ui.dialog() as report_dialog, ui.card().classes("dialog-card w-full gap-3").style("max-width: 760px"):
+        dialog_header("Active health check", report_dialog)
+        passed = bool(report.get("success"))
+        with ui.row().classes("items-center gap-3"):
+            ui.label("PASSED" if passed else "FAILED").classes(f"text-base font-bold {'st-ok' if passed else 'st-fail'}")
+            ui.label(report["timestamp"]).classes("text-xs muted")
+        ui.label(report.get("message") or report.get("error", "Active health check failed")).classes("w-full")
         ui.textarea("JSON report", value=json_text).props("readonly").classes("w-full")
         ui.button(
             "DOWNLOAD JSON",
+            icon="download",
             on_click=lambda: ui.download(json_text.encode(), filename, "application/json"),
-        ).props("color=amber-8")
+        ).props("unelevated").classes("primary-btn")
     report_dialog.open()
     ui.download(json_text.encode(), filename, "application/json")
-    if report.get("success"):
-        ui.notify(report.get("message", "Active diagnostics completed"), type="positive")
+    if passed:
+        notify(report.get("message", "Active health check completed"), type="positive")
     else:
-        ui.notify(report.get("error", "Active diagnostics failed"), type="negative")
+        notify(report.get("error", "Active health check failed"), type="negative")
 
 
 def send_strong_kick():
@@ -1905,7 +1959,11 @@ def index():
         if record_text != last.get("record_text"):
             last["record_text"] = record_text
             recording_button.text = record_text
+            rec_chip_label.text = record_text.replace("STOP", "REC")
         recording_button.classes(add="btn-on" if recording_active else "", remove="" if recording_active else "btn-on")
+        if recording_active != last.get("rec_chip"):
+            last["rec_chip"] = recording_active
+            rec_chip.set_visibility(recording_active)
 
         if (len(ip_list), robot_ip) != last.get("ip_built") and not menu_state["open"]:  # ip_list only ever grows
             last["ip_built"] = (len(ip_list), robot_ip)
@@ -1935,7 +1993,31 @@ def index():
         if state["walking"] != last.get("walking"):
             last["walking"] = state["walking"]
             mode_button.text = "STAND" if state["walking"] else "WALK"
-            mode_button.classes(add="btn-on" if state["walking"] else "", remove="" if state["walking"] else "btn-on")
+            mode_button.props(f"icon={'accessibility_new' if state['walking'] else 'directions_walk'}")
+            mode_chip_label.text = "WALKING" if state["walking"] else "STANDING"
+            mode_chip_icon.props(f"name={'directions_walk' if state['walking'] else 'accessibility_new'}")
+
+        pad_on = controller_layout != "none"
+        if pad_on != last.get("pad_on"):
+            last["pad_on"] = pad_on
+            stage.classes(add="pad-on") if pad_on else stage.classes(remove="pad-on")
+
+        now = time.monotonic()
+        fps = last.setdefault("fps", {"t": now, "n": state["count"][CAMERAS[0]], "value": 0.0})
+        if now - fps["t"] >= 1.0:
+            count = state["count"][CAMERAS[0]]
+            fps.update(value=(count - fps["n"]) / (now - fps["t"]), t=now, n=count)
+        has_video = state["jpeg"][CAMERAS[0]] is not None
+        fps_text = "" if not has_video else f"{fps['value']:.0f} FPS" if fps["value"] >= 1 else "NO NEW FRAMES"
+        if fps_text != last.get("fps_text"):
+            last["fps_text"] = fps_text
+            fps_chip.set_visibility(has_video)
+            fps_chip_label.text = fps_text
+            fps_chip.classes(add="chip-warn") if fps_text == "NO NEW FRAMES" else fps_chip.classes(remove="chip-warn")
+
+        if bool(state["chasing"]) != last.get("chase_chip"):
+            last["chase_chip"] = bool(state["chasing"])
+            chase_chip.set_visibility(bool(state["chasing"]))
 
         for cam, img in imgs.items():
             if view["mode"] == "DEPTH" and cam == CAMERAS[0]:
@@ -1963,6 +2045,8 @@ def index():
             robot_button.props(robot_icon_props())
             robot_badge.props(f"color={conn[0]}")
             robot_tooltip.text = conn[1]
+            link_dot.props(f"color={conn[0]}")
+            link_label.text = LINK_LABELS.get(conn[0], "No robot")
 
         alive = robot_alive()
         if robot_ip != last.get("alive_ip"):  # a different robot starts a fresh history
@@ -1987,6 +2071,7 @@ def index():
         ready = bool(robot_ip)
         if ready != last.get("ready"):
             last["ready"] = ready
+            mode_chip.set_visibility(ready)
             for control in robot_controls:
                 control.set_enabled(ready)
         can_record = recording_active or any(state["jpeg"].values())
@@ -1996,17 +2081,18 @@ def index():
 
         left_shown = depth_view_jpeg() if view["mode"] == "DEPTH" else state["jpeg"][CAMERAS[0]]
         if left_shown:
-            bubble = ("", "")
+            bubble = ("", "", "")
         elif view["mode"] == "DEPTH" and state["jpeg"][CAMERAS[0]]:
-            bubble = ("No depth data - the bridge must be running", "amber-5")
+            bubble = ("No depth data", "amber-5", "The bridge on the robot must be running to send depth.")
         else:
-            bubble = (conn[1], conn[0])
+            bubble = (conn[1], conn[0], video_hint(conn[0]))
         if bubble != last.get("bubble"):
             last["bubble"] = bubble
             no_video_bubble.set_visibility(bool(bubble[0]))
             if bubble[0]:
                 icon, style = BUBBLES.get(bubble[1], BUBBLES["grey-6"])
                 no_video_label.text = bubble[0]
+                no_video_hint_label.text = bubble[2]
                 reason_icon.props(f"name={icon}")
                 reason_bubble.style(replace=style)
 
@@ -2077,15 +2163,19 @@ def index():
     focus = {"cam": None}  # per page, so each viewer picks its own layout
     view = {"mode": VIEWS[0]}  # per page, one of VIEWS
 
+    ui.add_css(SHARED_CSS)
     ui.add_css("""
-        .nicegui-content { padding: 0.5rem; }
-        @media (min-width: 640px) { .nicegui-content { padding: 1rem; } }
-
-        .amber-btn { color: #FFAE00 !important; }
-        .amber-btn.btn-on { background: #FFAE00 !important; color: #1a1a1a !important; }
-        .estop-btn { background: #c10015 !important; color: #fff !important; border: 2px solid #ff4d5a !important; font-weight: 800 !important; }
-        .amber-toggle { border: 1px solid #FFAE00; }
-        .amber-toggle .q-btn { border-radius: 0; }
+        /* button hierarchy: primary = solid amber, secondary = amber outline, utility = grey outline, red = E-STOP and recording only */
+        .primary-btn { background: #FFAE00 !important; color: #1a1a1a !important; font-weight: 700 !important; }
+        .primary-btn:hover { background: #ffbf33 !important; }
+        .secondary-btn { color: #FFAE00 !important; }
+        .secondary-btn.btn-on { background: #FFAE00 !important; color: #1a1a1a !important; }
+        .utility-btn { color: #e0e0e0 !important; }
+        .estop-btn { background: #c10015 !important; color: #fff !important; border: 2px solid #ff4d5a !important; font-weight: 800 !important; letter-spacing: 0.05em; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.6); }
+        .estop-btn:hover { background: #e00019 !important; }
+        .estop-float { position: absolute; top: var(--s2); right: var(--s2); z-index: 5; min-height: 44px; min-width: 112px; }
+        .amber-toggle { border: 1px solid #FFAE00; border-radius: var(--r-sm); overflow: hidden; }
+        .amber-toggle .q-btn { border-radius: 0; min-height: 40px; }
 
         .rec-light { display: inline-block; width: 0.8em; height: 0.8em; margin-left: 0.4em; border: 2px solid currentColor; border-radius: 50%; }
         .rec-light.rec-on { background: #ff2d2d; border-color: #ff2d2d; box-shadow: 0 0 8px #ff2d2d; animation: rec-blink 1s steps(1) infinite; }
@@ -2093,21 +2183,36 @@ def index():
         .rec-btn { font-variant-numeric: tabular-nums; }
         .rec-btn .q-btn__content { flex-wrap: nowrap; white-space: nowrap; }
         .rec-btn .rec-light { flex: 0 0 auto; margin-left: 0.3em; }
-        .rec-btn.btn-on { background: #2a1111 !important; color: #FFAE00 !important; opacity: 1 !important; border-color: #ff2d2d; }
-        .rec-btn.btn-on .q-btn__content { color: #FFAE00 !important; }
+        .rec-btn.btn-on { background: #2a1111 !important; color: #fff !important; opacity: 1 !important; border-color: #ff2d2d; }
+        .rec-btn.btn-on .q-btn__content { color: #fff !important; }
 
-        .icon-btn { background: #242424 !important; border: 1px solid #333; transition: background 0.15s, border-color 0.15s, box-shadow 0.15s; }
-        .icon-btn:hover { background: #2e2e2e !important; border-color: #FFAE00; }
         .icon-btn.icon-on { border-color: #FFAE0080; box-shadow: 0 0 8px #FFAE0040; }
         .count-badge { top: -4px; right: -4px; font-size: 10px; min-width: 14px; padding: 1px 4px; }
-        .speed-pill { display: flex; align-items: center; gap: 0.5rem; height: 2.25rem; padding: 0 0.75rem; background: #242424; border: 1px solid #333; border-radius: 999px; }
+        .speed-pill { display: flex; align-items: center; gap: var(--s2); height: 2.5rem; padding: 0 var(--s3); background: #242424; border: 1px solid #333; border-radius: var(--r-pill); }
         .status-badge { top: -2px; right: -2px; min-width: 10px; min-height: 10px; padding: 0; border: 2px solid #1a1a1a; }
         .battery-low { animation: battery-pulse 1.2s ease-in-out infinite; }
         @keyframes battery-pulse { 50% { opacity: 0.45; } }
 
-        .panel { background: #1a1a1a; border: 1px solid #2e2e2e; border-radius: 14px; }
-        .header { padding: 0.5rem 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; }
-        .video.panel { padding: 0.5rem; }
+        /* header: connection (left), driving (centre), recording and tools (right) */
+        .header { padding: var(--s2) var(--s3); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2) var(--s4); }
+        .hdr-group { display: flex; align-items: center; gap: var(--s2); min-width: 0; }
+        .hdr-left { flex: 1 1 auto; }
+        .hdr-centre { flex: 1 1 100%; justify-content: center; }
+        .hdr-right { flex: 1 1 auto; justify-content: flex-end; }
+        .hdr-centre > .q-btn { flex: 1 1 0; min-width: 0; }
+        .hdr-centre > .speed-pill { flex: 2 1 0; min-width: 0; }
+        @media (min-width: 1280px) {
+            .hdr-left, .hdr-right { flex: 0 0 auto; }
+            .hdr-centre { flex: 1 1 0; max-width: 640px; }
+        }
+
+        /* live status chips in the video toolbar */
+        .chip { display: inline-flex; align-items: center; gap: var(--s1); height: 28px; padding: 0 var(--s3) 0 var(--s2); background: #242424; border: 1px solid #333; border-radius: var(--r-pill); font-size: 0.75rem; font-weight: 600; letter-spacing: 0.04em; white-space: nowrap; }
+        .chip.chip-warn { border-color: #cfa923; color: #f2c037; }
+        .chip.chip-rec { border-color: #ff2d2d; color: #fff; }
+
+        .video.panel { padding: var(--s2); }
+        .video .frames { border-radius: var(--r-sm); overflow: hidden; }
         .reason-bubble { max-width: 90%; }
         .page { max-width: 2200px; }
 
@@ -2140,6 +2245,9 @@ def index():
         .stage .stick-left { grid-area: left; justify-self: start; padding-left: 40%; }
         .stage .stick-right { grid-area: right; justify-self: end; padding-right: 40%; }
         .stage .stick-left, .stage .stick-right { background-color: transparent; }
+        /* with a physical controller the on-screen sticks only mirror it, unless the screen is touch */
+        .stage.pad-on .stick-left, .stage.pad-on .stick-right { opacity: 0.3; pointer-events: none; }
+        @media (pointer: coarse) { .stage.pad-on .stick-left, .stage.pad-on .stick-right { opacity: 1; pointer-events: auto; } }
 
         /* phone landscape: gamepad layout, sticks either side of the video */
         @media (orientation: landscape) and (max-height: 500px) {
@@ -2157,19 +2265,32 @@ def index():
             }
         }
 
-        /* wide desktop: the header collapses to one row to leave the picture more height */
-        @media (min-width: 1280px) {
-            .header { flex-direction: row; align-items: center; gap: 1rem; }
-        }
+        /* wide desktop: the header is one row, which leaves the picture more height */
         @media (min-width: 1280px) and (min-height: 501px) {
             .stage .video .frames, .stage .video :is(img, svg) { max-height: calc(100dvh - 11.5rem); }
         }
     """)
 
     with ui.column().classes("page w-full items-stretch mx-auto gap-2 sm:gap-3"):
+        action = dict(color="#FFAE00")
+        action_classes = "min-w-0 h-10 px-1 text-xs sm:px-3 sm:text-sm"
+
+        def menu_item(text, icon, on_click):
+            with ui.item(on_click=on_click) as item:
+                with ui.item_section().props("avatar").classes("min-w-0"):
+                    ui.icon(icon, size="xs", color="amber-8")
+                label = ui.item_section(text)
+            return item, label
+
+        def make_chip(icon, text, color="grey-6", extra_classes=""):
+            with ui.element("div").classes("chip " + extra_classes) as chip:
+                dot = ui.icon(icon, size="xs", color=color)
+                label = ui.label(text)
+            return chip, dot, label
+
         with ui.element("div").classes("panel header"):
-            # phone: the status chip drops to its own line. desktop: one row, chip fills the middle.
-            with ui.row().classes("xl:contents w-full items-center gap-x-2 gap-y-1 sm:gap-x-4"):
+            # left: connection
+            with ui.element("div").classes("hdr-group hdr-left"):
                 ui.image(source=ASSETS / "numote.png").props("fit=contain").classes("shrink-0 w-12 h-7 sm:w-20 sm:h-12")  # 517x302 logo
 
                 ip_menu()
@@ -2185,81 +2306,82 @@ def index():
                             for name, colour, text in connection_rows():
                                 with ui.row().classes("items-center no-wrap gap-2 w-full"):
                                     dot = ui.icon("circle", size="xs", color=colour)
-                                    ui.label(name).classes("text-sm opacity-80")
+                                    ui.label(name).classes("text-sm muted")
                                     status_text = ui.label(text).classes("text-sm ml-auto text-right")
                                     if name == "Bridge file":
                                         ui.button(icon="refresh", on_click=refresh_bridge).props("flat round dense size=sm color=amber-8").tooltip("Re-check the bridge; copy it and restart if it differs")
                                 status_rows[name] = (dot, status_text)
-                ip_label = ui.label(robot_ip or "NO ROBOT").classes("max-sm:hidden text-xs font-medium opacity-80 whitespace-nowrap")
+                ip_label = ui.label(robot_ip or "NO ROBOT").classes("max-sm:hidden text-xs font-medium muted whitespace-nowrap")
 
-                with ui.dialog() as mapping_dialog, ui.card().classes("gap-1").style("max-width: 95vw !important; width: 1000px; overflow-x: auto"):
-                    with ui.row().classes("w-full items-center justify-between no-wrap"):
-                        ui.label("Controller mapping").classes("text-lg font-medium")
-                        ui.button(icon="close", on_click=lambda: mapping_dialog.close()).props("flat round dense")
-                    mapping_view()
-                controller_button = ui.button(on_click=open_mapping).props(f"flat round dense {controller_icon_props()}").classes("xl:order-2 icon-btn" + (" icon-on" if controller_layout != "none" else ""))
-                with controller_button:
-                    controller_tooltip = ui.tooltip(f"{controller_status} (click for mapping)")
-                ui.button(icon="monitor_heart", on_click=lambda: ui.navigate.to("/status")).props("flat round dense color=grey-4").classes("xl:order-2 icon-btn").tooltip("Robot status: motors, battery, IMU")
-
-                with ui.row().classes("items-center no-wrap gap-2 w-28 sm:w-56 xl:order-3"):
-                    ui.label("Battery").classes("max-sm:hidden whitespace-nowrap")
+                with ui.row().classes("items-center no-wrap gap-2 w-24 sm:w-40"):
+                    ui.label("Battery").classes("max-sm:hidden whitespace-nowrap muted text-xs")
                     battery_display = ui.linear_progress(show_value=False, size="20px", color=None).classes("grow rounded")
                     with battery_display:
                         battery_label = ui.label().classes("absolute-center text-xs sm:text-sm text-white")
                     battery_tooltip = ui.tooltip("No battery data")
 
-            with ui.row().classes("xl:contents w-full items-center gap-2"):
-                # phone: 2 columns, WALK + speed share the first row. desktop: one inline row.
-                with ui.element("div").classes("grid grid-cols-2 gap-2 w-full sm:flex sm:flex-1 sm:w-auto sm:items-stretch"):
-                    action = dict(color="#FFAE00")
-                    action_classes = "min-w-0 h-9 px-1 text-xs sm:flex-1 sm:min-w-24 sm:px-3 sm:text-sm"
-                    ui.button(
-                        "E-STOP",
-                        on_click=emergency_stop,
-                    ).props("dense").classes(action_classes + " estop-btn")
-                    mode_button = ui.button(text="WALK", on_click=lambda: run_robot_action("Stand" if state["walking"] else "Walk", toggle_robot_mode), **action).props("dense outline").classes(action_classes + " amber-btn")
-                    with ui.element("div").classes("speed-pill min-w-0 sm:w-56 sm:shrink-0"):
-                        ui.icon("speed", size="xs", color="amber-8")
-                        speed_slider = ui.slider(min=10, max=100, step=5, value=round(max_mag * 100),
-                                                on_change=lambda e: set_speed_limit(e.value)).props('color=amber-8 track-size=4px thumb-size=16px thumb-path="M7,3 h6 v14 h-6 z"').classes("grow")
-                        ui.label().classes("w-9 text-right text-xs opacity-80").bind_text_from(speed_slider, "value", lambda v: f"{v:.0f}%")
-                    chase_button = ui.button(text="CHASE", on_click=toggle_chase, **action).props("dense outline").classes(action_classes + " amber-btn")
-                    with ui.dropdown_button("ACTIONS", auto_close=True, **action).props("dense outline").classes(action_classes + " amber-btn") as actions_button:
-                        with ui.item(on_click=run_passive_diagnostics):
-                            ui.item_section("DIAGNOSTICS")
-                        with ui.item(on_click=run_active_diagnostics_confirmation):
-                            ui.item_section("ACTIVE DIAGNOSTICS")
-                        with ui.item(on_click=lambda: run_robot_action("Get up", send_action, "get_up")):
-                            ui.item_section("GET UP")
-                        with ui.item(on_click=lambda: run_robot_action("Wave", toggle_wave)):
-                            wave_label = ui.item_section("WAVE")
-                        with ui.item(on_click=lambda: run_robot_action("Kick", send_soccer_kick)):
-                            ui.item_section("KICK")
-                        with ui.item(on_click=random_dance_from_ui) as dance_item:
-                            ui.item_section("DANCE")
-                        dance_item.set_visibility(False)  # refresh() shows it once the bridge is up
-                    with ui.element("div").classes("col-span-2 flex items-center gap-2 sm:col-span-1 sm:flex-1"):
-                        recording_button = ui.button(text="RECORD", on_click=toggle_recording_from_ui, **action).props("dense outline").classes(action_classes + " amber-btn rec-btn grow")
-                        with recording_button:
-                            rec_light = ui.element("span").classes("rec-light" + (" rec-on" if recording_active else ""))
-                        ui.button(icon="folder_open", on_click=open_recordings_folder).props("flat round dense color=white").classes("icon-btn").tooltip("Open recordings folder")
+            # centre: driving
+            with ui.element("div").classes("hdr-group hdr-centre"):
+                mode_button = ui.button(text="WALK", icon="directions_walk", on_click=lambda: run_robot_action("Stand" if state["walking"] else "Walk", toggle_robot_mode), **action).props("dense unelevated").classes(action_classes + " primary-btn")
+                with ui.element("div").classes("speed-pill"):
+                    ui.icon("speed", size="xs", color="amber-8")
+                    speed_slider = ui.slider(min=10, max=100, step=5, value=round(max_mag * 100),
+                                            on_change=lambda e: set_speed_limit(e.value)).props('color=amber-8 track-size=4px thumb-size=16px thumb-path="M7,3 h6 v14 h-6 z" aria-label="Speed limit"').classes("grow")
+                    ui.label().classes("w-9 text-right text-xs muted").bind_text_from(speed_slider, "value", lambda v: f"{v:.0f}%")
+                chase_button = ui.button(text="CHASE", icon="my_location", on_click=toggle_chase, **action).props("dense outline").classes(action_classes + " secondary-btn")
 
-        with ui.element("div").classes("stage"):
+            # right: skills, health, recording, controller, status page
+            with ui.element("div").classes("hdr-group hdr-right"):
+                with ui.dropdown_button("SKILLS", icon="sports_martial_arts", auto_close=True, color="grey-4").props("dense outline").classes(action_classes + " utility-btn") as actions_button:
+                    menu_item("Get up", "arrow_upward", lambda: run_robot_action("Get up", send_action, "get_up"))
+                    _, wave_label = menu_item("Wave", "waving_hand", lambda: run_robot_action("Wave", toggle_wave))
+                    menu_item("Kick", "sports_soccer", lambda: run_robot_action("Kick", send_soccer_kick))
+                    dance_item, _ = menu_item("Dance", "music_note", random_dance_from_ui)
+                    dance_item.set_visibility(False)  # refresh() shows it once the bridge is up
+                with ui.dropdown_button("HEALTH", icon="monitor_heart", auto_close=True, color="grey-4").props("dense outline").classes(action_classes + " utility-btn") as health_button:
+                    menu_item("Passive", "fact_check", run_passive_diagnostics)
+                    menu_item("Active", "troubleshoot", run_active_diagnostics_confirmation)
+                recording_button = ui.button(text="RECORD", on_click=toggle_recording_from_ui, color="grey-4").props("dense outline").classes(action_classes + " utility-btn rec-btn sm:min-w-28")
+                with recording_button:
+                    rec_light = ui.element("span").classes("rec-light" + (" rec-on" if recording_active else ""))
+                ui.button(icon="folder_open", on_click=open_recordings_folder).props('flat round dense color=white aria-label="Open recordings folder"').classes("icon-btn").tooltip("Open recordings folder")
+
+                with ui.dialog() as mapping_dialog, ui.card().classes("dialog-card gap-1").style("max-width: 95vw !important; width: 1000px; overflow-x: auto"):
+                    dialog_header("Controller mapping", mapping_dialog)
+                    mapping_view()
+                controller_button = ui.button(on_click=open_mapping).props(f"flat round dense {controller_icon_props()}").classes("icon-btn" + (" icon-on" if controller_layout != "none" else ""))
+                with controller_button:
+                    controller_tooltip = ui.tooltip(f"{controller_status} (click for mapping)")
+                ui.button(icon="monitor_heart", on_click=lambda: ui.navigate.to("/status")).props('flat round dense color=grey-4 aria-label="Robot status"').classes("icon-btn").tooltip("Robot status: motors, battery, IMU")
+
+        with ui.element("div").classes("stage") as stage:
             with ui.element("div").classes("panel video w-full flex flex-col gap-2") as video:
                 with ui.row().classes("w-full items-center justify-between gap-2"):
                     ui.toggle(list(VIEWS), value=view["mode"], on_change=lambda e: view.update(mode=e.value)).props("dense unelevated color=transparent text-color=amber-8 toggle-color=amber-8 toggle-text-color=black").classes("amber-toggle")
-                    recording_display = ui.label(recording_status).classes("order-last w-full sm:order-none sm:w-auto sm:flex-1 truncate text-xs opacity-80 text-center")
+                    with ui.row().classes("status-chips items-center no-wrap gap-2 grow justify-center max-sm:order-last max-sm:w-full"):
+                        _, link_dot, link_label = make_chip("circle", "No robot")
+                        mode_chip, mode_chip_icon, mode_chip_label = make_chip("accessibility_new", "STANDING", "amber-8")
+                        mode_chip.set_visibility(False)
+                        chase_chip, _, _ = make_chip("my_location", "CHASING", "amber-8")
+                        chase_chip.set_visibility(False)
+                        rec_chip, _, rec_chip_label = make_chip("fiber_manual_record", "REC 00:00", "red-5", "chip-rec")
+                        rec_chip.set_visibility(False)
+                        fps_chip, _, fps_chip_label = make_chip("videocam", "", "grey-5")
+                        fps_chip.set_visibility(False)
+                    recording_display = ui.label(recording_status).classes("order-last w-full sm:order-none sm:w-auto truncate text-xs muted text-center")
                     recording_display.set_visibility(False)  # refresh() shows it for 10 s after a recording ends
-                    ui.button(icon="fullscreen", on_click=lambda: ui.run_javascript(f"getHtmlElement({video.id}).requestFullscreen()")).props("flat round dense color=white").classes("icon-btn")
+                    ui.button(icon="fullscreen", on_click=lambda: ui.run_javascript(f"getHtmlElement({video.id}).requestFullscreen()")).props('flat round dense color=white aria-label="Fullscreen"').classes("icon-btn").tooltip("Fullscreen")
                 with ui.element("div").classes("frames relative w-full flex gap-1"):
                     imgs = {cam: ui.interactive_image().classes("min-w-0 flex-1 cursor-pointer") for cam in CAMERAS}
                     for cam, img in imgs.items():
                         img.on("click", lambda _, cam=cam: toggle_focus(cam))
+                    ui.button("E-STOP", icon="power_settings_new", color=None, on_click=emergency_stop).props('dense aria-label="Emergency stop"').classes("estop-btn estop-float")  # inside the video, so it stays visible in fullscreen
                     with ui.element("div").classes("absolute inset-x-0 top-6 flex justify-center pointer-events-none") as no_video_bubble:
-                        with ui.row().classes("reason-bubble items-center no-wrap gap-2 px-4 py-2 rounded-lg shadow-lg") as reason_bubble:
-                            reason_icon = ui.icon("videocam_off", size="sm")
-                            no_video_label = ui.label().classes("text-sm")
+                        with ui.column().classes("reason-bubble items-center gap-1 px-4 py-2 rounded-lg shadow-lg") as reason_bubble:
+                            with ui.row().classes("items-center no-wrap gap-2"):
+                                reason_icon = ui.icon("videocam_off", size="sm")
+                                no_video_label = ui.label().classes("text-sm font-medium")
+                            no_video_hint_label = ui.label().classes("text-xs text-center")
                     no_video_bubble.set_visibility(False)
             left_stick = ui.joystick(
                 color='#FFAE00',
@@ -2272,7 +2394,7 @@ def index():
                 size=200,
             ).classes("stick-right")
 
-    robot_controls = (actions_button, chase_button, mode_button)
+    robot_controls = (actions_button, health_button, chase_button, mode_button)
     last = {
         "n": {},
         "ips": len(ip_list),
@@ -2341,31 +2463,28 @@ def index():
 
 @ui.page("/status")
 def status_page():
+    ui.add_css(SHARED_CSS)
     ui.add_css("""
-        .nicegui-content { padding: 0.5rem; }
-        @media (min-width: 640px) { .nicegui-content { padding: 1rem; } }
-        .panel { background: #1a1a1a; border: 1px solid #2e2e2e; border-radius: 14px; padding: 0.75rem 1rem; }
-        .icon-btn { background: #242424 !important; border: 1px solid #333; }
-        .icon-btn:hover { border-color: #FFAE00; }
-        .section-title { color: #FFAE00; font-size: 0.75rem; font-weight: 600; letter-spacing: 0.08em; margin-bottom: 0.4rem; }
+        .panel { padding: var(--s3) var(--s4); }
         .kv { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-        .kv td, .kv th { padding: 0.2rem 0.5rem; border-bottom: 1px solid #262626; text-align: left; vertical-align: top; }
-        .kv th { opacity: 0.6; font-weight: 500; }
+        .kv td, .kv th { padding: var(--s1) var(--s2); border-bottom: 1px solid #262626; text-align: left; vertical-align: top; }
+        .kv th { color: #b8b8b8; font-weight: 500; }
         .kv td.num { font-variant-numeric: tabular-nums; }
         .kv tr.dead td { color: #ff6b6b; }
-        .field { opacity: 0.5; width: 3rem; }
+        .field { color: #9a9a9a; width: 3rem; }
         .page { max-width: 1100px; }
 
         .battery { display: flex; align-items: center; }
-        .battery-body { position: relative; width: 140px; height: 56px; border: 3px solid #cfcfcf; border-radius: 8px; padding: 4px; }
+        .battery-body { position: relative; width: 140px; height: 56px; border: 3px solid #cfcfcf; border-radius: var(--r-sm); padding: var(--s1); }
         .battery-cap { width: 8px; height: 22px; background: #cfcfcf; border-radius: 0 4px 4px 0; }
         .battery-fill { height: 100%; border-radius: 3px; transition: width 0.6s ease, background 0.6s ease; }
         .battery-text { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
                         font-weight: 700; font-size: 1.1rem; color: #fff; text-shadow: 0 1px 3px #000; }
         .imu-dot { width: 14px; height: 14px; border-radius: 50%; }
+        .stale { color: #f2c037; }
     """)
 
-    NO_DATA = "<div class='opacity-60 text-sm'>No data</div>"
+    NO_DATA = "<div class='muted text-sm'>No data</div>"
 
     def kv_table(fields):
         if not fields:
@@ -2394,10 +2513,10 @@ def status_page():
 
     with ui.column().classes("page w-full mx-auto gap-3"):
         with ui.row().classes("panel w-full items-center gap-3 no-wrap"):
-            ui.button(icon="arrow_back", on_click=lambda: ui.navigate.to("/")).props("flat round dense color=grey-4").classes("icon-btn").tooltip("Back to NUmote")
+            ui.button(icon="arrow_back", on_click=lambda: ui.navigate.to("/")).props('flat round dense color=grey-4 aria-label="Back to NUmote"').classes("icon-btn").tooltip("Back to NUmote")
             ui.label("Robot status").classes("text-lg font-medium")
-            ui.label(robot_ip or "NO ROBOT").classes("text-xs opacity-70")
-            age_label = ui.label().classes("ml-auto text-xs opacity-70")
+            ui.label(robot_ip or "NO ROBOT").classes("text-xs muted")
+            age_label = ui.label().classes("ml-auto text-xs muted")
             summary_label = ui.label().classes("text-sm font-medium")
 
         with ui.element("div").classes("w-full grid gap-3 md:grid-cols-3"):
@@ -2409,7 +2528,7 @@ def status_page():
                             battery_fill = ui.element("div").classes("battery-fill")
                             battery_text = ui.label("--").classes("battery-text")
                         ui.element("div").classes("battery-cap")
-                    battery_temp_label = ui.label().classes("text-sm opacity-80")
+                    battery_temp_label = ui.label().classes("text-sm muted")
             with ui.element("div").classes("panel"):
                 ui.label("IMU").classes("section-title")
                 with ui.row().classes("items-center gap-2 no-wrap"):
@@ -2429,6 +2548,7 @@ def status_page():
         s, at = state["status"], state["status_at"]
         age = time.monotonic() - at if at else None
         age_label.text = "No status received" if age is None else f"Updated {age:.1f} s ago" + (" (stale)" if age > 5 else "")
+        age_label.classes(add="stale", remove="muted") if age is None or age > 5 else age_label.classes(add="muted", remove="stale")
         if at == last.get("at"):
             return
         last["at"] = at
