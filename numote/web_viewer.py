@@ -1,4 +1,4 @@
-import asyncio, base64, os, queue, shutil, struct, subprocess, threading, time
+import asyncio, base64, math, os, queue, shutil, struct, subprocess, threading, time
 from datetime import datetime
 from pathlib import Path
 
@@ -70,6 +70,7 @@ VISION_INTERFACE_SETUP = os.environ.get(
     "/opt/booster/booster_agent_data/data/agents/extract/com.boosterobotics.soccer/agent/vision_interface/share/vision_interface/local_setup.bash",
 )  # robot path; provides the message type the bridge needs for detections
 relay_frame_at = 0.0  # monotonic time of the last relay frame
+depth_wanted_at = 0.0  # monotonic time a page last showed the DEPTH view; see depth_wanted
 bridge_hashes = {"local": "", "remote": ""}  # short SHA-256 prefixes; remote is "", "missing" or "?" when unknown
 bridge_status = ""  # progress of the SSH deploy and start, shown in the header
 
@@ -353,7 +354,7 @@ def toggle_video_recording():
             try:
                 for cam in cameras:
                     recorders[cam] = VideoRecorder(output_dir, cam)
-                if state["depth"]:
+                if state["depth"] or relay_active():  # depth starts flowing once recording asks for it
                     recorders["depth"] = DepthRecorder(output_dir)
                 if relay_active() and CAMERAS[0] in cameras:  # detections only come through the bridge
                     recorders["detections"] = VideoRecorder(output_dir, "detections")
@@ -421,6 +422,10 @@ def on_frame(cam, jpeg):
     add_recording_frame(cam, jpeg)
     if cam == CAMERAS[0]:
         add_detections_frame(jpeg)
+
+def depth_wanted():
+    """Whether to ask the bridge for depth, its costliest stream: only for a DEPTH view or a recording."""
+    return recording_active or time.monotonic() - depth_wanted_at < 2.0
 
 def relay_active():
     return time.monotonic() - relay_frame_at < 2.0
@@ -551,7 +556,11 @@ async def relay_loop(ip):
             reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, CAMERA_RELAY_PORT), timeout=5)
             print(f"camera relay connected ({ip}:{CAMERA_RELAY_PORT})")
             last_error = None
+            sent_depth_wanted = None
             while True:
+                if depth_wanted() != sent_depth_wanted:  # one byte to the bridge: 1 = send depth, 0 = don't
+                    sent_depth_wanted = depth_wanted()
+                    writer.write(b"\x01" if sent_depth_wanted else b"\x00")
                 stream, size = struct.unpack("<BI", await asyncio.wait_for(reader.readexactly(5), timeout=5))
                 payload = await reader.readexactly(size)
                 if stream < len(CAMERAS):
@@ -821,7 +830,9 @@ def poll_pad():
     if hat != head_dir:
         head_dir = hat
         print(f"d-pad (head): yaw={hat[0]} pitch={hat[1]}")
-        if head:
+        if vr_head_follower.active():
+            print("d-pad (head) ignored: the VR headset is steering the head")
+        elif head:
             head.set_dir(*hat)
 
     if pad and pad.get_numaxes() >= 4:
@@ -1002,6 +1013,119 @@ def send_action(action: str, value: int = 0, agent: str = "com.boosterobotics.de
     }
     return _send_robot_request(msg, f"action {action} agent={agent}")
 
+def signed_relay_request(command):
+    """A request line body the bridge's robot-action port accepts, signed with STRONG_KICK_TOKEN."""
+    timestamp = int(time.time())
+    nonce = secrets.token_hex(16)
+    signature = hmac.new(
+        STRONG_KICK_TOKEN.encode(),
+        f"{command}\n{timestamp}\n{nonce}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    return {"command": command, "timestamp": timestamp, "nonce": nonce, "signature": signature}
+
+class VrHeadFollower(threading.Thread):
+    """Points the robot's head where the VR headset looks, through the bridge's head_stream.
+
+    Safety: it sends only while the headset has following switched on and its angles are fresh,
+    moves the head no faster than VR_HEAD_SPEED, and clamps to RotateHead's range (the bridge
+    clamps again). When it stops sending, the bridge ends the stream and the head holds still.
+    """
+
+    RATE = 20  # Hz
+    STALE_AFTER = 0.3  # s without a headset update stops following
+    YAW_LIMIT = 0.785  # rad, matches HEAD_YAW_LIMIT in NUmote_bridge.py
+    PITCH_MIN, PITCH_MAX = -0.3, 1.0
+    SPEED = float(os.environ.get("NUMOTE_VR_HEAD_SPEED", "1.0"))  # rad/s per axis
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.lock = threading.Lock()
+        self.follow = False
+        self.target = (0.0, 0.0)  # (yaw, pitch) in RotateHead's convention
+        self.updated_at = 0.0
+        self.conn = None
+        self.conn_ip = None
+        self.commanded = None  # last (yaw, pitch) sent this stream
+        self.retry_at = 0.0
+
+    def update(self, follow, yaw, pitch):
+        """From the headset: yaw positive left, pitch positive up, radians from straight ahead."""
+        with self.lock:
+            # RotateHead pitch is positive down, so the headset's pitch flips
+            self.target = (max(-self.YAW_LIMIT, min(self.YAW_LIMIT, yaw)),
+                           max(self.PITCH_MIN, min(self.PITCH_MAX, -pitch)))
+            self.updated_at = time.monotonic()
+            self.follow = follow
+
+    def stop(self):
+        with self.lock:
+            self.follow = False
+
+    def active(self):
+        with self.lock:
+            return self.follow and time.monotonic() - self.updated_at < self.STALE_AFTER
+
+    def _close(self, reason):
+        if self.conn:
+            self.conn.close()
+            print(f"VR head follow stopped ({reason})")
+        self.conn = self.conn_ip = self.commanded = None
+
+    def _open(self, ip):
+        conn = socket.create_connection((ip, STRONG_KICK_PORT), timeout=2)
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.sendall(json.dumps(signed_relay_request("head_stream")).encode() + b"\n")
+            with conn.makefile("rb") as stream:
+                response = json.loads(stream.readline(4097) or b"{}")
+            if response.get("success") is not True:
+                raise ConnectionError(response.get("error", "bridge closed the connection"))
+        except Exception:
+            conn.close()
+            raise
+        self.conn, self.conn_ip = conn, ip
+        print("VR head follow started")
+
+    def run(self):
+        interval = 1 / self.RATE
+        while True:
+            time.sleep(interval)
+            ip = robot_ip
+            if not self.active():
+                self._close("following off or headset quiet")
+                continue
+            if self.conn and self.conn_ip != ip:
+                self._close("robot changed")
+            if not ip or not STRONG_KICK_TOKEN:
+                continue
+            if not self.conn:
+                if time.monotonic() < self.retry_at:
+                    continue
+                try:
+                    self._open(ip)
+                except Exception as e:
+                    print(f"VR head follow unavailable: {e}; retrying in 2s")
+                    self.retry_at = time.monotonic() + 2
+                    continue
+            with self.lock:
+                target = self.target
+            if self.commanded is None:
+                # the head's actual angle is unknown, so start where the headset already is;
+                # RotateHead then makes the first move at the robot's own pace
+                self.commanded = target
+            step = self.SPEED * interval
+            self.commanded = tuple(c + max(-step, min(step, t - c)) for c, t in zip(self.commanded, target))
+            try:
+                yaw, pitch = self.commanded
+                self.conn.sendall(json.dumps({"yaw": round(yaw, 4), "pitch": round(pitch, 4)}).encode() + b"\n")
+            except OSError as e:
+                self._close(f"connection lost: {e}")
+                self.retry_at = time.monotonic() + 2
+
+vr_head_follower = VrHeadFollower()
+vr_head_follower.start()
+
 def send_relay_command(command):
     label = {"shoot": "Strong Kick", "dance": "Random Dance", "dangerous_dance": "Dangerous Dance"}[command]
     if not robot_ip:
@@ -1011,19 +1135,7 @@ def send_relay_command(command):
         print(f"{label} disabled: set NUMOTE_STRONG_KICK_TOKEN on the app and robot")
         return None
 
-    timestamp = int(time.time())
-    nonce = secrets.token_hex(16)
-    signature = hmac.new(
-        STRONG_KICK_TOKEN.encode(),
-        f"{command}\n{timestamp}\n{nonce}".encode(),
-        hashlib.sha256,
-    ).hexdigest()
-    request = {
-        "command": command,
-        "timestamp": timestamp,
-        "nonce": nonce,
-        "signature": signature,
-    }
+    request = signed_relay_request(command)
     try:
         with socket.create_connection((robot_ip, STRONG_KICK_PORT), timeout=5) as conn:
             conn.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
@@ -1713,6 +1825,9 @@ def index():
             mode_button.text = "STAND" if state["walking"] else "WALK"
             mode_button.classes(add="btn-on" if state["walking"] else "", remove="" if state["walking"] else "btn-on")
 
+        if view["mode"] == "DEPTH":
+            global depth_wanted_at
+            depth_wanted_at = time.monotonic()
         for cam, img in imgs.items():
             if view["mode"] == "DEPTH" and cam == CAMERAS[0]:
                 jpeg, count = depth_view_jpeg(), state["depth_count"]
@@ -2240,6 +2355,28 @@ def status_page():
 @app.get("/vr")
 def vr():
     return FileResponse(Path(__file__).with_name("vr.html"))
+
+@app.websocket("/vr/head")
+async def vr_head(ws: WebSocket):
+    """Head angles from vr.html, about 20 times a second while in VR, for VrHeadFollower."""
+    await ws.accept()
+    following = False
+    try:
+        while True:
+            angles = json.loads(await ws.receive_text())
+            yaw, pitch, follow = float(angles["yaw"]), float(angles["pitch"]), angles.get("follow") is True
+            if not (math.isfinite(yaw) and math.isfinite(pitch)):
+                continue
+            if follow != following:
+                following = follow
+                print(f"VR head follow {'ON' if follow else 'OFF'} (toggled from the headset)")
+                if follow and head:
+                    head.set_dir(0, 0)  # release a held d-pad so the two don't fight
+            vr_head_follower.update(follow, yaw, pitch)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        vr_head_follower.stop()
 
 @app.websocket("/vr/ws")
 async def vr_frames(ws: WebSocket):

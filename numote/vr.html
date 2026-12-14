@@ -163,6 +163,59 @@ setInterval(() => {
   streamText.textContent = `Cameras: left ${left} fps, right ${right} fps`;
 }, 1000);
 
+// Head angles for the robot, in radians: yaw positive turning left, pitch positive looking up,
+// pitch 0 level with the horizon. Pulling either trigger toggles following; yaw is zeroed to
+// wherever you look at that moment, so the robot's head starts from straight ahead.
+let headSocket = null;
+function connectHead() {
+  headSocket = new WebSocket(`wss://${location.host}/vr/head`);
+  headSocket.onclose = () => setTimeout(connectHead, 1000);
+}
+connectHead();
+
+function headAngles({ x, y, z, w }) {
+  // where the head's forward axis (-Z) points after rotating by the orientation quaternion
+  const forwardX = -2 * (x * z + w * y);
+  const forwardY = -2 * (y * z - w * x);
+  const forwardZ = -(1 - 2 * (x * x + y * y));
+  return {
+    yaw: Math.atan2(-forwardX, -forwardZ),
+    pitch: Math.asin(Math.max(-1, Math.min(1, forwardY))),
+  };
+}
+
+const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+
+let following = false;
+let yawZero = 0;
+let latestHead = null;
+let headSentAt = 0;
+
+function sendHead() {
+  if (!latestHead || headSocket.readyState !== WebSocket.OPEN) return;
+  headSocket.send(JSON.stringify({
+    yaw: wrapAngle(latestHead.yaw - yawZero),
+    pitch: latestHead.pitch,
+    follow: following,
+  }));
+}
+
+function onHeadPose(time, pose) {
+  latestHead = headAngles(pose.transform.orientation);
+  if (time - headSentAt < 50) return;  // 20 Hz
+  headSentAt = time;
+  sendHead();
+}
+
+function setFollowing(on, inputSource) {
+  following = on;
+  if (on && latestHead) yawZero = latestHead.yaw;
+  sendHead();
+  statusText.textContent = on ? "VR session running. Robot head following." : "VR session running. Robot head still.";
+  // one strong buzz for on, one light buzz for off
+  inputSource?.gamepad?.hapticActuators?.[0]?.pulse(on ? 1.0 : 0.3, on ? 150 : 60);
+}
+
 function drawEye(view, layer) {
   let index = view.eye === "right" ? 1 : 0;
   if (SWAP_EYES) index = 1 - index;
@@ -184,25 +237,31 @@ async function startSession() {
   enterButton.disabled = true;
   try {
     const session = await navigator.xr.requestSession("immersive-vr");
+    session.addEventListener("select", (event) => setFollowing(!following, event.inputSource));
     session.addEventListener("end", () => {
+      setFollowing(false);
+      latestHead = null;
       enterButton.disabled = false;
       statusText.textContent = "VR session ended.";
     });
     session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
-    // head-locked rendering ignores where the head is, so the viewer space is all that's needed
-    const space = await session.requestReferenceSpace("viewer");
+    // local is fixed to where the head was at the start, so its pose gives head angles; rendering
+    // stays head-locked because drawEye uses only the projection, never the view transform
+    const space = await session.requestReferenceSpace("local");
 
     const onFrame = (time, frame) => {
       session.requestAnimationFrame(onFrame);
       const pose = frame.getViewerPose(space);
       if (!pose) return;
+      onHeadPose(time, pose);
       const layer = session.renderState.baseLayer;
       gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
       gl.clear(gl.COLOR_BUFFER_BIT);
       for (const view of pose.views) drawEye(view, layer);
     };
     session.requestAnimationFrame(onFrame);
-    statusText.textContent = "VR session running.";
+    following = false;
+    statusText.textContent = "VR session running. Pull a trigger to make the robot's head follow yours.";
   } catch (error) {
     enterButton.disabled = false;
     statusText.textContent = `Could not start VR: ${error.message}`;

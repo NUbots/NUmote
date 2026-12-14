@@ -21,6 +21,7 @@ The camera port is unauthenticated and read-only. An optional robot-action port 
 import hashlib
 import hmac
 import json
+import math
 import os
 import random
 import socket
@@ -42,7 +43,7 @@ DETECTIONS_TOPIC = "/booster_vision/detection"
 DEPTH_STREAM = len(TOPICS)
 DETECTIONS_STREAM = DEPTH_STREAM + 1
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 51120
-QUALITY = int(sys.argv[2]) if len(sys.argv) > 2 else 98
+QUALITY = int(sys.argv[2]) if len(sys.argv) > 2 else 80  # 98 doubled CPU and Wi-Fi use for no visible gain
 STRONG_KICK_PORT = int(os.environ.get("NUMOTE_STRONG_KICK_PORT", "51121"))
 STRONG_KICK_TOKEN = os.environ.get("NUMOTE_STRONG_KICK_TOKEN", "")
 SDK_DOMAIN_ID = int(os.environ.get("NUMOTE_BOOSTER_SDK_DOMAIN_ID", "0"))
@@ -62,11 +63,16 @@ K1_DANGEROUS_DANCE_CHOICES = (  # big whole-body moves; only reachable through t
 	("Roundhouse Kick", "kRoundhouseKick"),
 )
 DANCE_COMMANDS = {"dance": K1_DANCE_CHOICES, "dangerous_dance": K1_DANGEROUS_DANCE_CHOICES}
+# RotateHead's documented range; the robot side enforces it whatever the host sends
+HEAD_YAW_LIMIT = 0.785  # rad, positive looks left
+HEAD_PITCH_MIN, HEAD_PITCH_MAX = -0.3, 1.0  # rad, positive looks down
+HEAD_STREAM_TIMEOUT = 1.0  # s without a target ends the stream; the head holds its last angle
 
 latest = [None] * (DETECTIONS_STREAM + 1)  # (sequence, packet) per stream
 seq = 0
 cond = threading.Condition()
 clients = 0
+depth_wanted = {}  # conn -> whether that client wants depth; a client that never says wants it
 sdk_lock = threading.Lock()
 sdk_client = None
 nonce_lock = threading.Lock()
@@ -84,7 +90,8 @@ def to_bgr(msg):
 
 
 def on_depth(msg):
-	if not clients:
+	# depth is the costliest stream to encode and send, so skip it unless a client wants it
+	if not any(depth_wanted.values()):
 		return
 	try:
 		if msg.encoding != "mono16":
@@ -131,11 +138,29 @@ def on_detections(msg):
 	publish(DETECTIONS_STREAM, json.dumps(objects, separators=(",", ":")).encode())
 
 
+def read_client_requests(conn):
+	"""A client may send single bytes: 1 to receive depth, 0 to stop. Older hosts send nothing."""
+	try:
+		while byte := conn.recv(1):
+			wanted = byte != b"\x00"
+			with cond:
+				if conn not in depth_wanted:  # the client already disconnected
+					return
+				changed = depth_wanted[conn] != wanted
+				depth_wanted[conn] = wanted
+			if changed:
+				print(f"depth {'on' if wanted else 'off'} for a client", flush=True)
+	except OSError:
+		pass
+
+
 def serve_client(conn, addr):
 	global clients
 	sent = [0] * len(latest)
 	with cond:
 		clients += 1
+		depth_wanted[conn] = True
+	threading.Thread(target=read_client_requests, args=(conn,), daemon=True).start()
 	print(f"client {addr[0]} connected", flush=True)
 	try:
 		while True:
@@ -151,6 +176,7 @@ def serve_client(conn, addr):
 	finally:
 		with cond:
 			clients -= 1
+			depth_wanted.pop(conn, None)
 		conn.close()
 		print(f"client {addr[0]} disconnected", flush=True)
 
@@ -166,7 +192,7 @@ def authorize_strong_kick(request):
 	if not STRONG_KICK_TOKEN:
 		return False, "robot-action relay is not configured"
 	command = request.get("command")
-	if command != "shoot" and command not in DANCE_COMMANDS:
+	if command not in ("shoot", "head_stream") and command not in DANCE_COMMANDS:
 		return False, "unsupported command"
 
 	timestamp = request.get("timestamp")
@@ -231,20 +257,56 @@ def execute_random_dance(choices):
 	return dance_name
 
 
+def stream_head(conn, stream, addr):
+	"""After an authorized head_stream request: one JSON line per target, {"yaw": rad, "pitch": rad},
+	in RotateHead's convention (positive yaw looks left, positive pitch looks down)."""
+	conn.sendall(b'{"success":true}\n')
+	conn.settimeout(HEAD_STREAM_TIMEOUT)
+	print(f"head stream started from {addr[0]}", flush=True)
+	last_error = None
+	try:
+		while True:
+			line = stream.readline(256)
+			if not line:
+				break
+			target = json.loads(line)
+			yaw, pitch = float(target["yaw"]), float(target["pitch"])
+			if not (math.isfinite(yaw) and math.isfinite(pitch)):
+				raise ValueError("non-finite head target")
+			yaw = max(-HEAD_YAW_LIMIT, min(HEAD_YAW_LIMIT, yaw))
+			pitch = max(HEAD_PITCH_MIN, min(HEAD_PITCH_MAX, pitch))
+			with sdk_lock:
+				_, client = get_sdk_client()
+				status = client.RotateHead(pitch, yaw)
+			error = f"status {status}" if status else None
+			if error != last_error:  # once per change, not 20 times a second
+				print(f"RotateHead {'rejected: ' + error if error else 'accepted'}", flush=True)
+				last_error = error
+	except socket.timeout:
+		print("head stream timed out; holding the last angle", flush=True)
+	except Exception as e:
+		print(f"head stream from {addr[0]} failed: {e}", flush=True)
+	print(f"head stream from {addr[0]} ended", flush=True)
+
+
 def serve_command_client(conn, addr):
 	with conn:
 		conn.settimeout(8)
 		try:
 			with conn.makefile("rb") as stream:
 				line = stream.readline(4097)
-			if not line or len(line) > 4096:
-				raise ValueError("invalid request size")
-			request = json.loads(line)
-			if not isinstance(request, dict):
-				raise ValueError("invalid request")
-			authorized, error = authorize_strong_kick(request)
-			if not authorized:
-				raise PermissionError(error)
+				if not line or len(line) > 4096:
+					raise ValueError("invalid request size")
+				request = json.loads(line)
+				if not isinstance(request, dict):
+					raise ValueError("invalid request")
+				authorized, error = authorize_strong_kick(request)
+				if not authorized:
+					raise PermissionError(error)
+				if request["command"] == "head_stream":
+					conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+					stream_head(conn, stream, addr)
+					return
 			command = request["command"]
 			if command == "shoot":
 				execute_strong_kick()
